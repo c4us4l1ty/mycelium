@@ -1,3 +1,3 @@
 # mycelium
-- the project doesn't exist.
-- yet
+the project doesn't exist.
+ yet
