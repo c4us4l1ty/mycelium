@@ -98,4 +98,4 @@ You wanted to eliminate the necessity of the conventional app-store model altoge
 
 ***Mycelium: An attempt to redefine the ontology of software applications: what an application is, how it maintains its identity, how it manifests across different implementations, and how it exists independently of the platforms that execute and distribute it.***
 
-***One more important thing: Don’t just limit to “launcher” or “browser”, i need more creative things.. Like there was a project https\://github.com/ading2210/linuxpdf \-  Linux running from a PDF… I need software running from a PDF as well.***
+***One more important thing: Don’t just limit to “launcher” or “browser”, i need more creative things.. Like there was a project https\://github.com/ading2210/linuxpdf \-  Linux running from a PDF… I need software running from a PDF as well. etc etc....  and this should work with every programming language. THis is for a hackathon. I need viewable results***
