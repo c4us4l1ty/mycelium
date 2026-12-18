@@ -310,13 +310,12 @@ pub fn verify_release_artifact(
     verify_artifact(release, artifact)
 }
 
-/// Verify app identity, publisher key pin, signature, and artifact bytes.
+/// Verify app identity, publisher key pin, and signature without reading artifact bytes.
 /// The pin must come from a trust source independent of the release itself.
-pub fn verify_pinned_release_artifact(
+pub fn verify_pinned_release(
     release: &SignedRelease,
     pin: &PublisherTrustPin,
     trusted_key: &PublisherPublicKey,
-    artifact: &[u8],
 ) -> Result<(), ReleaseError> {
     pin.validate()?;
     if release.payload.app.id != pin.app_id {
@@ -325,7 +324,18 @@ pub fn verify_pinned_release_artifact(
     if pin.key_id != trusted_key.key_id || pin.key_id != release.signature.key_id {
         return Err(ReleaseError::KeyIdMismatch);
     }
-    verify_release_artifact(release, trusted_key, artifact)
+    verify_release(release, trusted_key)
+}
+
+/// Verify app identity, publisher key pin, signature, and artifact bytes.
+pub fn verify_pinned_release_artifact(
+    release: &SignedRelease,
+    pin: &PublisherTrustPin,
+    trusted_key: &PublisherPublicKey,
+    artifact: &[u8],
+) -> Result<(), ReleaseError> {
+    verify_pinned_release(release, pin, trusted_key)?;
+    verify_artifact(release, artifact)
 }
 
 fn key_id(raw_public_key: &[u8; 32]) -> String {
@@ -540,11 +550,18 @@ mod tests {
 
         let other_key = SigningKey::from_bytes(&[14u8; 32]);
         let other_publisher = PublisherPublicKey::from_verifying_key(&other_key.verifying_key());
-        let mut wrong_key_pin = pin;
+        let mut wrong_key_pin = pin.clone();
         wrong_key_pin.key_id = other_publisher.key_id;
         assert!(matches!(
             verify_pinned_release_artifact(&release, &wrong_key_pin, &publisher, bytes),
             Err(ReleaseError::KeyIdMismatch)
+        ));
+
+        let mut malformed_pin = pin;
+        malformed_pin.key_id = "not-a-sha256".into();
+        assert!(matches!(
+            verify_pinned_release(&release, &malformed_pin, &publisher),
+            Err(ReleaseError::InvalidTrustPin)
         ));
     }
 

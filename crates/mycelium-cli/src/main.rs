@@ -2,9 +2,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use mycelium_core::{
-    artifact_sha256, sign_release, verify_artifact, verify_release, AppIdentity,
-    ArtifactDescriptor, CapabilityRequest, PublisherPublicKey, ReleasePayload, HOST_ABI,
-    RELEASE_FORMAT,
+    artifact_sha256, sign_release, verify_artifact, verify_pinned_release, verify_release,
+    AppIdentity, ArtifactDescriptor, CapabilityRequest, PublisherPublicKey, PublisherTrustPin,
+    ReleasePayload, HOST_ABI, RELEASE_FORMAT,
 };
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ use wasmparser::{
 const MAX_PROJECT_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_RELEASE_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 const MAX_PUBLISHER_KEY_RECORD_BYTES: usize = 16 * 1024;
+const MAX_TRUST_PIN_BYTES: usize = 16 * 1024;
 const MAX_PRIVATE_KEY_BYTES: usize = 32;
 const MAX_WASM_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
 
@@ -41,8 +42,8 @@ enum Commands {
     Keygen(KeygenArgs),
     /// Run the configured project build and produce a signed release directory.
     Build(BuildArgs),
-    /// Verify a signature against the supplied publisher key and check the artifact.
-    /// This does not establish trust in that key.
+    /// Verify a signature, supplied publisher key, optional pin, and artifact.
+    /// Trust in the key or pin source must be established separately.
     Verify(VerifyArgs),
 }
 
@@ -80,6 +81,9 @@ struct VerifyArgs {
     release: PathBuf,
     #[arg(long)]
     key: PathBuf,
+    /// Optional app/key binding from an independently trusted host pin file.
+    #[arg(long)]
+    pin: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,7 +262,18 @@ fn verify(args: VerifyArgs) -> Result<()> {
         serde_json::from_slice(&read_bounded(&args.release, MAX_RELEASE_DESCRIPTOR_BYTES)?)?;
     let public_key: PublisherPublicKey =
         serde_json::from_slice(&read_bounded(&args.key, MAX_PUBLISHER_KEY_RECORD_BYTES)?)?;
-    verify_release(&release, &public_key)?;
+    let pin = args
+        .pin
+        .as_ref()
+        .map(|path| read_bounded(path, MAX_TRUST_PIN_BYTES))
+        .transpose()?
+        .map(|bytes| serde_json::from_slice::<PublisherTrustPin>(&bytes))
+        .transpose()?;
+    if let Some(pin) = &pin {
+        verify_pinned_release(&release, pin, &public_key)?;
+    } else {
+        verify_release(&release, &public_key)?;
+    }
     let artifact_path = args
         .release
         .parent()
@@ -271,7 +286,13 @@ fn verify(args: VerifyArgs) -> Result<()> {
         release.payload.app.id, release.payload.app.version
     );
     println!("Release digest: {}", release.release_hash);
-    println!("Verification used the supplied publisher key; publisher trust is external to this command.");
+    if pin.is_some() {
+        println!("The release matched the supplied app/key pin; trust in the pin's source remains external.");
+    } else {
+        println!(
+            "No app/key pin was supplied; publisher identity is not established by this command."
+        );
+    }
     Ok(())
 }
 
