@@ -14,7 +14,13 @@ The machine-readable schema is `schema/trust-pin-v0.schema.json`. The core API `
 
 **This pin format is not self-authenticating.** Loading a pin from the release directory, or trusting it merely because it validates against the schema, establishes no authority. A host must obtain the initial pin through an independent trust action (for example, a user-confirmed fingerprint or a host operator's curated configuration) and protect its local trust store. No automatic first-use trust is implied.
 
-This proposal supports only a fixed app/key binding. After comparing the publisher fingerprint through an independent channel, a user can record the binding with:
+This proposal supports only a fixed app/key binding. The CLI can display the key record's fingerprint:
+
+```sh
+mycelium fingerprint --key publisher.public.json
+```
+
+Compare that output with the publisher fingerprint obtained through an independent channel; merely printing a fingerprint from a downloaded key does not establish trust. After the independent comparison, a user can record the binding with:
 
 ```sh
 mycelium pin \

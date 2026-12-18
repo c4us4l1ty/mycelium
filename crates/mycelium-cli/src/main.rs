@@ -48,6 +48,8 @@ enum Commands {
     Verify(VerifyArgs),
     /// Create a non-overwriting app/key pin after independent fingerprint confirmation.
     Pin(PinArgs),
+    /// Print a publisher-key fingerprint for comparison through an independent channel.
+    Fingerprint(FingerprintArgs),
 }
 
 #[derive(Debug, Args)]
@@ -102,6 +104,12 @@ struct PinArgs {
     out: PathBuf,
 }
 
+#[derive(Debug, Args)]
+struct FingerprintArgs {
+    #[arg(long)]
+    key: PathBuf,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectConfig {
@@ -129,6 +137,7 @@ fn main() -> Result<()> {
         Commands::Build(args) => build(args),
         Commands::Verify(args) => verify(args),
         Commands::Pin(args) => pin(args),
+        Commands::Fingerprint(args) => fingerprint(args),
     }
 }
 
@@ -331,6 +340,18 @@ fn pin(args: PinArgs) -> Result<()> {
     println!("Created pin for {} with key {}", pin.app_id, pin.key_id);
     println!("Only trust this pin if you compared the fingerprint through an independent channel.");
     Ok(())
+}
+
+fn fingerprint(args: FingerprintArgs) -> Result<()> {
+    println!("{}", publisher_key_fingerprint(&args.key)?);
+    Ok(())
+}
+
+fn publisher_key_fingerprint(path: &Path) -> Result<String> {
+    let bytes = read_bounded(path, MAX_PUBLISHER_KEY_RECORD_BYTES)?;
+    let public_key: PublisherPublicKey = serde_json::from_slice(&bytes)?;
+    public_key.to_verifying_key()?;
+    Ok(public_key.key_id)
 }
 
 fn create_trust_pin(
@@ -947,6 +968,23 @@ mod tests {
         assert!(project_path(root, Path::new("")).is_err());
         assert!(project_path(root, Path::new("../outside.wasm")).is_err());
         assert!(project_path(root, Path::new("/outside.wasm")).is_err());
+    }
+
+    #[test]
+    fn fingerprint_command_value_matches_canonical_publisher_key_id() {
+        let dir = test_temp_dir("fingerprint");
+        fs::create_dir_all(&dir).unwrap();
+        let signing_key = SigningKey::from_bytes(&[19u8; 32]);
+        let public_key = PublisherPublicKey::from_verifying_key(&signing_key.verifying_key());
+        let path = dir.join("publisher.public.json");
+        fs::write(&path, serde_json::to_vec(&public_key).unwrap()).unwrap();
+        assert_eq!(publisher_key_fingerprint(&path).unwrap(), public_key.key_id);
+
+        let mut tampered = public_key;
+        tampered.key_id = "0".repeat(64);
+        fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(publisher_key_fingerprint(&path).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
