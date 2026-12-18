@@ -235,11 +235,7 @@ fn build(args: BuildArgs) -> Result<()> {
         .with_context(|| format!("reading app artifact {}", source.display()))?;
     validate_guest_module(&wasm)?;
     let key_path = args.key.unwrap_or_else(|| root.join(&config.publisher_key));
-    let seed: [u8; 32] = read_bounded(&key_path, MAX_PRIVATE_KEY_BYTES)
-        .with_context(|| format!("reading publisher key {}", key_path.display()))?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("publisher key file must contain exactly 32 raw bytes"))?;
-    let signing_key = SigningKey::from_bytes(&seed);
+    let signing_key = read_signing_key(&key_path)?;
 
     let payload = ReleasePayload {
         format: RELEASE_FORMAT.into(),
@@ -637,6 +633,30 @@ impl EmptyFallback for String {
 
 static STAGING_DIRECTORY_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Read the local Ed25519 seed, rejecting broad Unix permissions before loading it.
+fn read_signing_key(path: &Path) -> Result<SigningKey> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("reading publisher key metadata {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("publisher key {} must be a regular file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            bail!(
+                "publisher private key {} is accessible by group or others; restrict it with chmod 600",
+                path.display()
+            );
+        }
+    }
+    let seed: [u8; 32] = read_bounded(path, MAX_PRIVATE_KEY_BYTES)
+        .with_context(|| format!("reading publisher key {}", path.display()))?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("publisher key file must contain exactly 32 raw bytes"))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
 /// Create a file exclusively, write it completely, and remove partial output on failure.
 fn write_new_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let mut options = fs::OpenOptions::new();
@@ -760,6 +780,22 @@ mod tests {
             publisher_key: ".mycelium/publisher.key".into(),
             capabilities: vec![],
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signing_key_loader_rejects_group_or_world_readable_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_temp_dir("private-key-mode");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("publisher.key");
+        fs::write(&path, [42u8; 32]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_signing_key(&path).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_signing_key(&path).is_ok());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
