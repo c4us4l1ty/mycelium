@@ -8,7 +8,7 @@ This ABI connects a compiler-produced WebAssembly core module to a Mycelium host
 
 - Initial target: `wasm32-unknown-unknown`, core WebAssembly module.
 - Module exports `memory` and `mycelium_start() -> i32`.
-- Optional exports: `mycelium_event(ptr: i32, len: i32)`, `mycelium_alloc(len: i32) -> i32`, `mycelium_dealloc(ptr: i32, len: i32)`, and `mycelium_stop()`.
+- Optional exports: the event-delivery group `mycelium_event(ptr: i32, len: i32)`, `mycelium_alloc(len: i32) -> i32`, and `mycelium_dealloc(ptr: i32, len: i32)` (all three or none), plus `mycelium_stop()`.
 - Guest pointers are 32-bit byte offsets into the exported linear memory. The host validates every range, length, and multiplication before reading or writing.
 - The module may import only named Mycelium host functions for this ABI version. Ambient filesystem, sockets, clocks, environment variables, and arbitrary system calls are not supplied by this initial interface.
 - ABI v0 has no implicit Wasm start section. Startup happens only when the host calls `mycelium_start`; additional exports beyond the names listed below are rejected by the initial tooling profile.
@@ -19,12 +19,12 @@ This ABI connects a compiler-produced WebAssembly core module to a Mycelium host
 | --- | --- | --- |
 | `memory` | WebAssembly memory | Required, one memory |
 | `mycelium_start` | `() -> i32` | Required |
-| `mycelium_event` | `(i32, i32) -> ()` | Optional |
-| `mycelium_alloc` | `(i32) -> i32` | Optional; required when the host delivers events |
-| `mycelium_dealloc` | `(i32, i32) -> ()` | Optional; pair with allocation when exported |
+| `mycelium_event` | `(i32, i32) -> ()` | Optional; only valid with both allocator exports |
+| `mycelium_alloc` | `(i32) -> i32` | Optional; part of the all-or-none event-delivery group |
+| `mycelium_dealloc` | `(i32, i32) -> ()` | Optional; part of the all-or-none event-delivery group |
 | `mycelium_stop` | `() -> ()` | Optional |
 
-All guest function signatures are checked exactly. Event delivery is unavailable unless the guest exports the required event/allocation functions and the host supports that profile.
+All guest function signatures are checked exactly. Event delivery is unavailable unless the guest exports all three event/allocation functions and the host supports that profile.
 
 ## Host imports
 
@@ -54,11 +54,11 @@ The initial view envelope is:
 }
 ```
 
-The host treats all values as data, constructs controls through safe APIs, and keeps publisher identity, capability prompts, and recovery UI outside guest control. The v0 host limits message size, element count, string length, and nesting; unsupported element types fail closed.
+The schema is `schema/ui-v0.schema.json`. The host treats all values as data, constructs controls through safe APIs, and keeps publisher identity, capability prompts, and recovery UI outside guest control. It rejects duplicate element IDs and treats all text as untrusted plain text, never HTML. A secure password/credential-entry widget, arbitrary URLs, and guest-controlled styling are not part of this initial UI profile; hosts must not present ordinary guest-defined input controls as secure secret-entry UI. The v0 host limits message size, element count, string length, and nesting; unsupported element types fail closed.
 
 ## Host-to-guest events
 
-The host serializes a versioned event object to UTF-8 JSON, asks `mycelium_alloc` for guest memory, writes the bounded bytes, calls `mycelium_event(ptr, len)`, then calls `mycelium_dealloc` when exported. Event examples include button activation, text input changes, pointer coordinates, keyboard input, and lifecycle notifications. Exact event schemas and normalization rules must be fixed in conformance tests before ABI v0 is declared stable.
+The proposed event schema is `schema/event-v0.schema.json`. Every event has `abi: mycelium.event.v0` and one of the versioned types in that schema: button activation, input change, pointer, key, text input, or lifecycle. Pointer coordinates are unsigned 16-bit normalized viewport coordinates (0 is left/top; 65535 is right/bottom); pointer IDs are host-local. `key.code` follows the `KeyboardEvent.code` naming convention, and modifiers are explicit booleans. Host-specific inputs must be normalized into these forms, bounded by size/rate limits, and delivered only through the complete event-delivery export group. The host serializes an event as UTF-8 JSON, asks `mycelium_alloc` for guest memory, writes the bounded bytes, calls `mycelium_event(ptr, len)`, then calls `mycelium_dealloc(ptr, len)`. These schemas are proposals; conformance tests are required before ABI v0 is stable.
 
 ## Framebuffer rules
 

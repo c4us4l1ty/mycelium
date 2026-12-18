@@ -317,6 +317,9 @@ fn validate_guest_module(bytes: &[u8]) -> Result<()> {
     let mut defined_memories = 0usize;
     let mut has_memory = false;
     let mut has_start = false;
+    let mut has_event = false;
+    let mut has_alloc = false;
+    let mut has_dealloc = false;
 
     for payload in WasmParser::new(0).parse_all(bytes) {
         match payload? {
@@ -395,6 +398,7 @@ fn validate_guest_module(bytes: &[u8]) -> Result<()> {
                                 .context("mycelium_start must have signature () -> i32")?;
                         }
                         mycelium_core::EXPORT_EVENT if export.kind == ExternalKind::Func => {
+                            has_event = true;
                             ensure_export_signature(
                                 &types,
                                 &function_type_indices,
@@ -405,6 +409,7 @@ fn validate_guest_module(bytes: &[u8]) -> Result<()> {
                             )?;
                         }
                         mycelium_core::EXPORT_ALLOC if export.kind == ExternalKind::Func => {
+                            has_alloc = true;
                             ensure_export_signature(
                                 &types,
                                 &function_type_indices,
@@ -415,6 +420,7 @@ fn validate_guest_module(bytes: &[u8]) -> Result<()> {
                             )?;
                         }
                         mycelium_core::EXPORT_DEALLOC if export.kind == ExternalKind::Func => {
+                            has_dealloc = true;
                             ensure_export_signature(
                                 &types,
                                 &function_type_indices,
@@ -445,6 +451,7 @@ fn validate_guest_module(bytes: &[u8]) -> Result<()> {
         }
     }
 
+    validate_event_export_group(has_event, has_alloc, has_dealloc)?;
     if defined_memories != 1 {
         bail!("guest must define exactly one linear memory for ABI {HOST_ABI}");
     }
@@ -453,6 +460,13 @@ fn validate_guest_module(bytes: &[u8]) -> Result<()> {
             "guest must export memory and mycelium_start for ABI {}",
             HOST_ABI
         );
+    }
+    Ok(())
+}
+
+fn validate_event_export_group(has_event: bool, has_alloc: bool, has_dealloc: bool) -> Result<()> {
+    if has_event != has_alloc || has_event != has_dealloc {
+        bail!("guest must export mycelium_event, mycelium_alloc, and mycelium_dealloc together");
     }
     Ok(())
 }
@@ -656,6 +670,14 @@ mod tests {
             "mycelium_start",
         )
         .is_err());
+    }
+
+    #[test]
+    fn event_delivery_exports_are_all_or_none() {
+        assert!(validate_event_export_group(false, false, false).is_ok());
+        assert!(validate_event_export_group(true, true, true).is_ok());
+        assert!(validate_event_export_group(true, false, true).is_err());
+        assert!(validate_event_export_group(false, true, false).is_err());
     }
 
     #[test]

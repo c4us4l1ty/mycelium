@@ -28,3 +28,8 @@ jobs:
         run: |
           printf '#include "sdk/c/include/mycelium/host.h"\nint main(void) { return 0; }\n' | cc -x c -fsyntax-only -
           printf '#include "sdk/c/include/mycelium/host.h"\nint main() { return 0; }\n' | c++ -x c++ -fsyntax-only -
+      - name: Validate protocol JSON Schemas
+        run: |
+          for schema in docs/protocol/schema/*.schema.json; do
+            npm exec --yes --package=ajv-cli@5.0.0 -- ajv compile --spec=draft2020 -s "$schema"
+          done

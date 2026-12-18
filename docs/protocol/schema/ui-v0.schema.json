@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mycelium:ui:v0:schema",
+  "title": "Mycelium structured UI envelope v0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["abi", "title", "elements"],
+  "properties": {
+    "abi": { "const": "mycelium.ui.v0" },
+    "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+    "elements": {
+      "type": "array",
+      "maxItems": 48,
+      "items": { "$ref": "#/$defs/element" }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z][A-Za-z0-9_-]*$"
+    },
+    "element": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "text"],
+          "properties": {
+            "type": { "const": "text" },
+            "text": { "type": "string", "maxLength": 4096 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "id", "label"],
+          "properties": {
+            "type": { "const": "button" },
+            "id": { "$ref": "#/$defs/id" },
+            "label": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "disabled": { "type": "boolean", "default": false }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "id", "label"],
+          "properties": {
+            "type": { "const": "input" },
+            "id": { "$ref": "#/$defs/id" },
+            "label": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "input_type": { "enum": ["text", "email", "number"], "default": "text" },
+            "value": { "type": "string", "maxLength": 4096 },
+            "placeholder": { "type": "string", "maxLength": 256 },
+            "required": { "type": "boolean", "default": false },
+            "max_length": { "type": "integer", "minimum": 1, "maximum": 4096 }
+          }
+        }
+      ]
+    }
+  }
+}
