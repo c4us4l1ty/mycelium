@@ -4,7 +4,7 @@ use ed25519_dalek::SigningKey;
 use mycelium_core::{
     artifact_sha256, sign_release, verify_artifact, verify_pinned_release, verify_release,
     AppIdentity, ArtifactDescriptor, CapabilityRequest, PublisherPublicKey, PublisherTrustPin,
-    ReleasePayload, HOST_ABI, RELEASE_FORMAT,
+    ReleasePayload, HOST_ABI, RELEASE_FORMAT, TRUST_PIN_FORMAT,
 };
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,8 @@ enum Commands {
     /// Verify a signature, supplied publisher key, optional pin, and artifact.
     /// Trust in the key or pin source must be established separately.
     Verify(VerifyArgs),
+    /// Create a non-overwriting app/key pin after independent fingerprint confirmation.
+    Pin(PinArgs),
 }
 
 #[derive(Debug, Args)]
@@ -86,6 +88,19 @@ struct VerifyArgs {
     pin: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+struct PinArgs {
+    #[arg(long)]
+    app_id: String,
+    #[arg(long)]
+    key: PathBuf,
+    /// Fingerprint compared out-of-band; it must not be copied from the untrusted release.
+    #[arg(long)]
+    confirm_key_id: String,
+    #[arg(long)]
+    out: PathBuf,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectConfig {
@@ -112,6 +127,7 @@ fn main() -> Result<()> {
         Commands::Keygen(args) => keygen(args),
         Commands::Build(args) => build(args),
         Commands::Verify(args) => verify(args),
+        Commands::Pin(args) => pin(args),
     }
 }
 
@@ -294,6 +310,50 @@ fn verify(args: VerifyArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn pin(args: PinArgs) -> Result<()> {
+    let key_bytes = read_bounded(&args.key, MAX_PUBLISHER_KEY_RECORD_BYTES)?;
+    let public_key: PublisherPublicKey = serde_json::from_slice(&key_bytes)?;
+    let pin = create_trust_pin(&args.app_id, &public_key, &args.confirm_key_id)?;
+    if args.out.exists() {
+        bail!(
+            "refusing to overwrite existing trust pin {}",
+            args.out.display()
+        );
+    }
+    if let Some(parent) = args
+        .out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = secure_create(&args.out)?;
+    file.write_all(&serde_json::to_vec_pretty(&pin)?)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    println!("Created pin for {} with key {}", pin.app_id, pin.key_id);
+    println!("Only trust this pin if you compared the fingerprint through an independent channel.");
+    Ok(())
+}
+
+fn create_trust_pin(
+    app_id: &str,
+    public_key: &PublisherPublicKey,
+    confirmed_key_id: &str,
+) -> Result<PublisherTrustPin> {
+    let _ = public_key.to_verifying_key()?;
+    if confirmed_key_id != public_key.key_id {
+        bail!("confirmed fingerprint does not match the supplied publisher key");
+    }
+    let pin = PublisherTrustPin {
+        format: TRUST_PIN_FORMAT.into(),
+        app_id: app_id.into(),
+        key_id: public_key.key_id.clone(),
+    };
+    pin.validate()?;
+    Ok(pin)
 }
 
 fn validate_project_config(config: &ProjectConfig) -> Result<()> {
@@ -639,6 +699,17 @@ mod tests {
         assert!(project_path(root, Path::new("")).is_err());
         assert!(project_path(root, Path::new("../outside.wasm")).is_err());
         assert!(project_path(root, Path::new("/outside.wasm")).is_err());
+    }
+
+    #[test]
+    fn trust_pin_requires_exact_fingerprint_confirmation() {
+        let signing_key = SigningKey::from_bytes(&[21u8; 32]);
+        let public_key = PublisherPublicKey::from_verifying_key(&signing_key.verifying_key());
+        let pin =
+            create_trust_pin("studio.delivery-client", &public_key, &public_key.key_id).unwrap();
+        assert_eq!(pin.app_id, "studio.delivery-client");
+        assert_eq!(pin.key_id, public_key.key_id);
+        assert!(create_trust_pin("studio.delivery-client", &public_key, &"a".repeat(64)).is_err());
     }
 
     #[test]
