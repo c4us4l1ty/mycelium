@@ -724,9 +724,8 @@ fn publish_release_directory(
     }
     if let Err(error) = fs::rename(&staging, output) {
         let _ = fs::remove_dir_all(&staging);
-        return Err(error).with_context(|| {
-            format!("publishing staged release to {}", output.display())
-        });
+        return Err(error)
+            .with_context(|| format!("publishing staged release to {}", output.display()));
     }
     Ok(output.to_path_buf())
 }
@@ -740,10 +739,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!(
-            "mycelium-{label}-{}-{unique}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("mycelium-{label}-{}-{unique}", std::process::id()))
     }
 
     fn valid_project_config() -> ProjectConfig {
@@ -784,7 +780,10 @@ mod tests {
         let args = KeygenArgs {
             out: dir.join("publisher"),
         };
-        keygen(KeygenArgs { out: args.out.clone() }).unwrap();
+        keygen(KeygenArgs {
+            out: args.out.clone(),
+        })
+        .unwrap();
         let private_path = args.out.with_extension("key");
         let public_path = args.out.with_extension("public.json");
         let private_before = fs::read(&private_path).unwrap();
@@ -837,9 +836,7 @@ mod tests {
         assert!(output.join("release.json").is_file());
         assert!(output.join("publisher.public.json").is_file());
         let original = fs::read(output.join("release.json")).unwrap();
-        assert!(
-            publish_release_directory(&output, b"replacement", &release, &public_key).is_err()
-        );
+        assert!(publish_release_directory(&output, b"replacement", &release, &public_key).is_err());
         assert_eq!(fs::read(output.join("release.json")).unwrap(), original);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
