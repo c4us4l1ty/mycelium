@@ -11,10 +11,24 @@ This ABI connects a compiler-produced WebAssembly core module to a Mycelium host
 - Optional exports: `mycelium_event(ptr: i32, len: i32)`, `mycelium_alloc(len: i32) -> i32`, `mycelium_dealloc(ptr: i32, len: i32)`, and `mycelium_stop()`.
 - Guest pointers are 32-bit byte offsets into the exported linear memory. The host validates every range, length, and multiplication before reading or writing.
 - The module may import only named Mycelium host functions for this ABI version. Ambient filesystem, sockets, clocks, environment variables, and arbitrary system calls are not supplied by this initial interface.
+- ABI v0 has no implicit Wasm start section. Startup happens only when the host calls `mycelium_start`; additional exports beyond the names listed below are rejected by the initial tooling profile.
+
+## Guest exports
+
+| Export | Signature | Status |
+| --- | --- | --- |
+| `memory` | WebAssembly memory | Required, one memory |
+| `mycelium_start` | `() -> i32` | Required |
+| `mycelium_event` | `(i32, i32) -> ()` | Optional |
+| `mycelium_alloc` | `(i32) -> i32` | Optional; required when the host delivers events |
+| `mycelium_dealloc` | `(i32, i32) -> ()` | Optional; pair with allocation when exported |
+| `mycelium_stop` | `() -> ()` | Optional |
+
+All guest function signatures are checked exactly. Event delivery is unavailable unless the guest exports the required event/allocation functions and the host supports that profile.
 
 ## Host imports
 
-Import module name: `mycelium_host_v0`.
+Import module name: `mycelium_host_v0`. Imports must match the listed function signatures exactly; non-function imports and unknown names are rejected.
 
 | Import | Signature | Meaning |
 | --- | --- | --- |

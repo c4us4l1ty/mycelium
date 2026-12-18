@@ -12,7 +12,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use wasmparser::{ExternalKind, Parser as WasmParser, Payload, TypeRef, Validator};
+use wasmparser::{
+    CompositeInnerType, ExternalKind, Parser as WasmParser, Payload, TypeRef, ValType, Validator,
+};
 
 const MAX_PROJECT_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_RELEASE_DESCRIPTOR_BYTES: usize = 1024 * 1024;
@@ -300,55 +302,185 @@ fn validate_project_config(config: &ProjectConfig) -> Result<()> {
 }
 
 fn validate_guest_module(bytes: &[u8]) -> Result<()> {
-    if bytes.len() < 8 || bytes.len() > 128 * 1024 * 1024 {
+    if bytes.len() < 8 || bytes.len() > MAX_WASM_ARTIFACT_BYTES {
         bail!("guest Wasm must be between 8 bytes and 128 MiB");
     }
     Validator::new()
         .validate_all(bytes)
         .context("invalid WebAssembly module")?;
+
+    let mut types: Vec<Option<(Vec<ValType>, Vec<ValType>)>> = Vec::new();
+    let mut function_type_indices = Vec::new();
+    let mut defined_memories = 0usize;
     let mut has_memory = false;
     let mut has_start = false;
+
     for payload in WasmParser::new(0).parse_all(bytes) {
         match payload? {
+            Payload::TypeSection(section) => {
+                for group in section {
+                    for subtype in group?.into_types() {
+                        let signature = match subtype.composite_type.inner {
+                            CompositeInnerType::Func(function) => {
+                                Some((function.params().to_vec(), function.results().to_vec()))
+                            }
+                            _ => None,
+                        };
+                        types.push(signature);
+                    }
+                }
+            }
             Payload::ImportSection(section) => {
                 for import in section {
                     let import = import?;
-                    if import.module != mycelium_core::HOST_IMPORT_MODULE
-                        || !matches!(import.ty, TypeRef::Func(_))
-                        || !matches!(
-                            import.name,
-                            mycelium_core::IMPORT_LOG
-                                | mycelium_core::IMPORT_UI_SUBMIT
-                                | mycelium_core::IMPORT_FRAME_SUBMIT
-                        )
-                    {
-                        bail!("unsupported guest import {}.{}", import.module, import.name);
+                    if import.module != mycelium_core::HOST_IMPORT_MODULE {
+                        bail!("unsupported guest import module `{}`", import.module);
                     }
+                    let TypeRef::Func(type_index) = import.ty else {
+                        bail!(
+                            "guest import {}.{} must be a function",
+                            import.module,
+                            import.name
+                        );
+                    };
+                    let (params, results): (&[ValType], &[ValType]) = match import.name {
+                        mycelium_core::IMPORT_LOG | mycelium_core::IMPORT_UI_SUBMIT => {
+                            (&[ValType::I32, ValType::I32], &[])
+                        }
+                        mycelium_core::IMPORT_FRAME_SUBMIT => (
+                            &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                            &[],
+                        ),
+                        _ => bail!("unsupported guest import {}.{}", import.module, import.name),
+                    };
+                    ensure_function_signature(&types, type_index, params, results).with_context(
+                        || {
+                            format!(
+                                "invalid guest import {}.{} signature",
+                                import.module, import.name
+                            )
+                        },
+                    )?;
+                    function_type_indices.push(type_index);
+                }
+            }
+            Payload::FunctionSection(section) => {
+                for type_index in section {
+                    function_type_indices.push(type_index?);
+                }
+            }
+            Payload::MemorySection(section) => {
+                for memory in section {
+                    memory?;
+                    defined_memories += 1;
                 }
             }
             Payload::ExportSection(section) => {
                 for export in section {
                     let export = export?;
-                    if export.name == mycelium_core::EXPORT_MEMORY
-                        && export.kind == ExternalKind::Memory
-                    {
-                        has_memory = true;
-                    }
-                    if export.name == mycelium_core::EXPORT_START
-                        && export.kind == ExternalKind::Func
-                    {
-                        has_start = true;
+                    match export.name {
+                        mycelium_core::EXPORT_MEMORY if export.kind == ExternalKind::Memory => {
+                            has_memory = true
+                        }
+                        mycelium_core::EXPORT_START if export.kind == ExternalKind::Func => {
+                            has_start = true;
+                            let type_index = function_type_indices
+                                .get(export.index as usize)
+                                .copied()
+                                .context("mycelium_start export has an invalid function index")?;
+                            ensure_function_signature(&types, type_index, &[], &[ValType::I32])
+                                .context("mycelium_start must have signature () -> i32")?;
+                        }
+                        mycelium_core::EXPORT_EVENT if export.kind == ExternalKind::Func => {
+                            ensure_export_signature(
+                                &types,
+                                &function_type_indices,
+                                export.index,
+                                &[ValType::I32, ValType::I32],
+                                &[],
+                                export.name,
+                            )?;
+                        }
+                        mycelium_core::EXPORT_ALLOC if export.kind == ExternalKind::Func => {
+                            ensure_export_signature(
+                                &types,
+                                &function_type_indices,
+                                export.index,
+                                &[ValType::I32],
+                                &[ValType::I32],
+                                export.name,
+                            )?;
+                        }
+                        mycelium_core::EXPORT_DEALLOC if export.kind == ExternalKind::Func => {
+                            ensure_export_signature(
+                                &types,
+                                &function_type_indices,
+                                export.index,
+                                &[ValType::I32, ValType::I32],
+                                &[],
+                                export.name,
+                            )?;
+                        }
+                        mycelium_core::EXPORT_STOP if export.kind == ExternalKind::Func => {
+                            ensure_export_signature(
+                                &types,
+                                &function_type_indices,
+                                export.index,
+                                &[],
+                                &[],
+                                export.name,
+                            )?;
+                        }
+                        _ => bail!("unsupported guest export `{}`", export.name),
                     }
                 }
             }
+            Payload::StartSection { .. } => {
+                bail!("module-level Wasm start sections are not supported by ABI v0");
+            }
             _ => {}
         }
+    }
+
+    if defined_memories != 1 {
+        bail!("guest must define exactly one linear memory for ABI {HOST_ABI}");
     }
     if !has_memory || !has_start {
         bail!(
             "guest must export memory and mycelium_start for ABI {}",
             HOST_ABI
         );
+    }
+    Ok(())
+}
+
+fn ensure_export_signature(
+    types: &[Option<(Vec<ValType>, Vec<ValType>)>],
+    function_type_indices: &[u32],
+    function_index: u32,
+    params: &[ValType],
+    results: &[ValType],
+    export_name: &str,
+) -> Result<()> {
+    let type_index = function_type_indices
+        .get(function_index as usize)
+        .copied()
+        .with_context(|| format!("export `{export_name}` has an invalid function index"))?;
+    ensure_function_signature(types, type_index, params, results)
+        .with_context(|| format!("export `{export_name}` has an invalid signature"))
+}
+
+fn ensure_function_signature(
+    types: &[Option<(Vec<ValType>, Vec<ValType>)>],
+    type_index: u32,
+    params: &[ValType],
+    results: &[ValType],
+) -> Result<()> {
+    let Some(Some((actual_params, actual_results))) = types.get(type_index as usize) else {
+        bail!("function type index does not refer to a function signature");
+    };
+    if actual_params != params || actual_results != results {
+        bail!("function signature does not match the ABI");
     }
     Ok(())
 }
@@ -455,6 +587,42 @@ mod tests {
     fn slugify_produces_a_nonempty_ascii_suffix() {
         assert_eq!(slugify("My Existing App"), "my-existing-app");
         assert_eq!(slugify("東京"), "app");
+    }
+
+    #[test]
+    fn abi_function_signature_check_is_exact() {
+        let types: Vec<Option<(Vec<ValType>, Vec<ValType>)>> = vec![
+            Some((vec![], vec![ValType::I32])),
+            Some((vec![ValType::I32, ValType::I32], vec![])),
+        ];
+        let functions = vec![0, 1];
+        assert!(ensure_export_signature(
+            &types,
+            &functions,
+            0,
+            &[],
+            &[ValType::I32],
+            "mycelium_start",
+        )
+        .is_ok());
+        assert!(ensure_export_signature(
+            &types,
+            &functions,
+            1,
+            &[ValType::I32, ValType::I32],
+            &[],
+            "mycelium_event",
+        )
+        .is_ok());
+        assert!(ensure_export_signature(
+            &types,
+            &functions,
+            0,
+            &[ValType::I32],
+            &[ValType::I32],
+            "mycelium_start",
+        )
+        .is_err());
     }
 
     #[test]
