@@ -1,0 +1,101 @@
+Google play policies sucks and that's what led me to “Mycelium”. Yes, the name tells far more about what this idea is about. Firstly I cannot monetize apps in Google Play because if I do then I would have to share my location and phone number with the world. I'm thinking of ditching this "apple, google" monopoly entirely and something like this…
+
+What if users can access my apps/games without downloading them? What if blockchain for programs and something like a open sourced protocol that developers could just import in their private repos that would compile the app in their repo (Not imitation of github CI) and when user searches for that app in the "launcher" \- because of that protocol \- it appears like a website in that “launcher”. But it's not a website.
+
+“Launcher” \= An app to host my other apps like I have an app that is yet to be published in appstore/playstore, for the sake of this lets assume its a food delivery app. but instead of directly publishing the food delivery app to the app/play store, I publish one app, the “launcher” and that launcher will host all my other apps through the mycelium protocol.
+
+And once the user downloads the “launcher” they don't have to again download the food delivery app, they search for the food delivery app in the “launcher” and launch it directly (because its already compiled on the developer’s repo) and the user can even pin it to their mobile's home screen for faster access.
+
+But this can have greater implications beyond the “launcher”, imagine running a 100% RUST app on a browser without embedding or imagine you made a game for console, but used the mycelium protocol on that game’s code and now it runs on a web browser. Or forking an open sourced repo like godot and adding the Mycelium and running it from the browser.
+
+I have a webpage and a mobile game, I would like to run that mobile game in my webpage through this.
+
+The exact flaw of the modern internet: **Servers are a tax, and servers are a honeypot.**
+
+Think about why apps get hacked today: a developer builds a Food Delivery app, rents an AWS server, puts a PostgreSQL database on it, and opens port 443 to the world. Every hacker on earth now has a single IP address to DDoS, SQL-inject, or breach to steal 10 million user records at once. And the developer has to pay AWS every month just to keep the lights on.
+
+If you eliminate the server, you eliminate both the **monthly bill** and the **central target**.
+
+### **The 3 Traps (Where Projects Like This Die) & How You Beat Them**
+
+#### **Trap 1: The Apple iOS "No-JIT" Hardware Lock**
+
+* **The Trap:** If developers compile their private Rust repos into WebAssembly (Wasm) and your Launcher uses a JIT compiler (like standard `wasmtime`) to run them at native speed, it will work great on Android and Desktop, **but iOS will crash immediately.** Apple’s kernel (`XNU`) strictly blocks non-Safari apps from marking memory pages as both Writable and Executable (`W^X`), which kills JIT compilation.  
+* **The MVP Solution (Split Execution):**  
+   In your Launcher, **95% of the heavy lifting (rendering, layout, cryptography, networking) stays in pre-compiled native Rust** inside the Launcher binary (`wgpu` \+ `egui` \+ `holonomy-crypto`).  
+   The developer’s private repo compiles to a tiny, stripped `wasm32-unknown-unknown` state-controller that runs inside **`wasmi`** (a pure-Rust, zero-JIT Wasm interpreter). Because `wasmi` only handles state transitions (button clicked \-\> validate form \-\> send encrypted struct) and hands all rendering off to your native Rust GPU code, it runs at 120fps on both iOS and Android without ever triggering Apple's JIT hardware block.
+
+#### **Trap 2: Building a Full Consensus Blockchain from Scratch**
+
+* **The Trap:** Trying to write a Proof-of-Stake or Proof-of-Work blockchain from scratch just so users can look up `@food-delivery` and verify order receipts. That will cost you 2 years of your life before you ever ship the Launcher.  
+* **The MVP Solution (DHT \+ Signed Hash-Chains):**  
+   Why do you need a blockchain in the MVP? For two things: **1\) Name resolution (`@food-delivery` \-\> Developer's Public Key)** and **2\) Tamper-proof state receipts.**  
+  * For discovery, use **PKARR** (Public-Key Addressable Resource Records) over the **Mainline BitTorrent DHT** (there is already a tiny Rust crate for this: `pkarr`). It piggybacks on an existing network of 10+ million nodes for \$0. The developer signs a 1,000-byte packet mapping their key to their latest `Holonomy` container root hash.  
+  * For receipts/orders, use an **Append-Only Merkle Log** (a local micro-chain between the two peers where every state update hashes the previous state \+ both parties' `Ed25519` / `ML-DSA` signatures). Zero miners, zero gas fees, instant finality, mathematically unforgeable.
+
+#### **Trap 3: The "Sleeping Peer" Problem (NAT Traversal & Offline Nodes)**
+
+* **The Trap:** In P2P, what happens when the developer closes their laptop, or a customer tries to send an order to a restaurant whose Wi-Fi is behind a strict Carrier-Grade NAT (CGNAT)?  
+* **The MVP Solution:** Don't write your own QUIC NAT-hole-puncher from zero. Build your transport layer on top of **`iroh`** (an open-source Rust library built specifically for direct P2P QUIC connections between public keys, with built-in hole-punching and verified `BLAKE3` blob streaming).  
+   And for when a peer goes offline? Use `Holonomy` slots\! Any node on the mesh can hold blind, fixed-size 64 KiB encrypted "mailbox slots" for a public key without having any idea what is inside them.
+
+**An application is not its source code. It is not its binary. It is not its interface. It is not its operating-system package.**
+
+Those are representations, implementations or manifestations of an application.
+
+The deeper object is its computational identity: the rules governing its state transitions, the capabilities it requires, the information it consumes and produces, and the observable behavior it promises.
+
+# **The correction that changes the entire architecture: MYCELIUM must be language-agnostic**
+
+There is a trap in saying: Compile everything into WebAssembly.
+
+That sounds like language independence, but it is only execution-format independence.
+
+These are different things.
+
+A Rust program, a Python program, a Java application and a C++ application do not have identical runtime assumptions.
+
+| Language | Principal complication |
+| ----- | ----- |
+| Rust | Ownership, async execution, native dependencies |
+| C/C++ | Native libraries, ABI compatibility, undefined behavior |
+| Python | Dynamic runtime, interpreter, native extensions |
+| Java | JVM assumptions, garbage collection, threading |
+| C\# | .NET runtime, reflection, garbage collection |
+| Go | Runtime, goroutines, garbage collection |
+| Swift | ARC, platform frameworks, native dependencies |
+| JavaScript | Dynamic execution, event loop, browser APIs |
+
+You cannot solve these differences by providing eight SDK wrappers around a Rust library.
+
+You need a language-neutral application contract.
+
+# **1\. The original problem**
+
+You were dissatisfied with the existing application-distribution model.
+
+Consider how software works today:
+
+1. A developer creates an application.  
+2. The application is packaged for a particular platform.  
+3. It is distributed through a platform-specific store or website.  
+4. The user downloads and installs it.  
+5. The operating system manages its execution.
+
+This creates several dependencies:
+
+* Android applications depend on Android's application ecosystem.  
+* iOS applications depend on Apple's distribution infrastructure.  
+* Desktop applications have their own packaging and installation systems.  
+* Web applications depend on browsers and web technologies.  
+* Developers are constrained by platform-specific distribution policies.
+
+You particularly disliked the restrictions imposed by Google Play and Apple's App Store.
+
+But your idea wasn't simply to create another app store.
+
+You wanted to eliminate the necessity of the conventional app-store model altogether.
+
+***Mycelium: An attempt to redefine the ontology of software applications: what an application is, how it maintains its identity, how it manifests across different implementations, and how it exists independently of the platforms that execute and distribute it.***
+
+***One more important thing: Don’t just limit to “launcher” or “browser”, i need more creative things.. Like there was a project https\://github.com/ading2210/linuxpdf \-  Linux running from a PDF… I need software running from a PDF as well.***
