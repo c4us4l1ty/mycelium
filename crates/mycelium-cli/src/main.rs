@@ -41,7 +41,8 @@ enum Commands {
     Keygen(KeygenArgs),
     /// Run the configured project build and produce a signed release directory.
     Build(BuildArgs),
-    /// Verify a release signature and its referenced artifact.
+    /// Verify a signature against the supplied publisher key and check the artifact.
+    /// This does not establish trust in that key.
     Verify(VerifyArgs),
 }
 
@@ -270,6 +271,7 @@ fn verify(args: VerifyArgs) -> Result<()> {
         release.payload.app.id, release.payload.app.version
     );
     println!("Release digest: {}", release.release_hash);
+    println!("Verification used the supplied publisher key; publisher trust is external to this command.");
     Ok(())
 }
 

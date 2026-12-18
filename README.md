@@ -7,7 +7,7 @@ Mycelium is being built as a protocol, developer toolchain, and compatible host 
 This branch begins the Rust core:
 
 - `mycelium-core`: v0 release metadata, canonical payload hashing, Ed25519 signing and verification, publisher-key identity, and strict validation.
-- `mycelium` CLI: `init`, `keygen`, `build`, and `verify` for existing project directories. It runs only a developer-configured build command; it does not generate app source.
+- `mycelium` CLI: `init`, `keygen`, `build`, and `verify` for existing project directories. It runs only a developer-configured build command; it does not generate app source. `verify` checks the signature against the supplied key and checks artifact bytes; it does not establish that the key belongs to the claimed publisher.
 - `mycelium-sdk` (Rust) and `sdk/c`: initial guest-side declarations for the proposed host ABI.
 - `docs/protocol`: initial release and ABI proposals.
 
