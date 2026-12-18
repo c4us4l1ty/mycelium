@@ -12,11 +12,11 @@ This principle applies to the whole project, not just a “weird targets” feat
 
 ## 1. The ambition
 
-Mycelium is a developer tool and protocol for making applications portable across compatible execution hosts. A developer should be able to work inside an existing project with commands such as `mycelium init`, `mycelium build`, `mycelium emit`, and `mycelium push`; publish a verifiable application realization; and have that application run on different Mycelium hosts without making a separate OS installer for every application.
+Mycelium is a developer tool and protocol for making applications portable across compatible execution hosts. Developers create their apps as they normally would, in their chosen language and framework, and integrate Mycelium support into the app/project. Once the app is ready, they use Mycelium to build/package/publish a supported realization instead of producing a platform-specific store artifact such as an Android `.aab`. Mycelium is therefore a replacement route for compatible builds and distribution—not a tool that requires developers to author their apps inside a Mycelium-only workflow.
 
-The intended outcome is that a Mycelium-targeted app can be built once and run, where its capabilities permit, on macOS, iOS, Android, Windows, Linux, browsers, and unconventional hosts such as PDF readers. **The host may need to be installed for each operating system; the application should not need a conventional per-app `.dmg`, `.ipa`, APK, or installer.**
+The intended outcome is that a Mycelium-integrated app can be built into a realization and run, where its capabilities permit, on macOS, iOS, Android, Windows, Linux, browsers, and unconventional hosts such as PDF readers. **The host may need to be installed for each operating system; the application should not need a conventional per-app `.dmg`, `.ipa`, APK, or installer.**
 
-“Uses Mycelium” means the app targets the Mycelium ABI or has a compatible realization/adapter. It does not mean an arbitrary existing AppKit/UIKit application becomes portable just by adding a wrapper. Mycelium should make the adaptation boundary small, explicit, and increasingly reusable—not claim that OS-specific code disappears.
+“Mycelium-integrated” means the developer has added the required Mycelium ABI/SDK/adapter or build integration to the app project. It does not mean an arbitrary existing source project—or an already-compiled `.aab`—becomes portable just by wrapping it. Mycelium needs source/build inputs or a supported intermediate representation to produce its realization. The integration mechanism and exact commands remain to be designed. Mycelium should make the adaptation boundary small and reusable, not claim that OS-specific code disappears.
 
 Mycelium must support both:
 
@@ -28,14 +28,16 @@ No app should be forced into blockchain execution or serverless design. Mycelium
 ## 2. Working architecture
 
 ```text
-Existing project
-  └─ mycelium CLI + language toolchain / adapter
-       └─ portable app contract (Mycelium ABI)
-            └─ signed, content-addressed realization package (working name: Spore)
-                 ├─ native Mycelium host
-                 ├─ browser host / web emitter
-                 ├─ constrained PDF emitter / PDF host
-                 └─ future hosts: mobile, documents, media, hardware-linked systems
+Developer builds app normally in chosen project/language/framework
+  └─ adds Mycelium integration (SDK / ABI / adapter / build integration; mechanism TBD)
+       └─ when app is ready, invokes Mycelium instead of platform-store packaging
+            └─ Mycelium build uses source/build inputs or supported IR
+                 └─ portable app contract (Mycelium ABI)
+                      └─ signed, content-addressed realization package (working name: Spore)
+                           ├─ native Mycelium host
+                           ├─ browser host / web emitter
+                           ├─ constrained PDF emitter / PDF host
+                           └─ future hosts: mobile, documents, media, hardware-linked systems
 
 Mycelium Ledger: identity, authority, release history, capability commitments, revocation
 Distribution mesh: discovery + artifact transfer + caching + optional relays
@@ -68,7 +70,42 @@ Use the peer network for discovery and transfer, not as a synonym for the ledger
 - **PDF:** a specialized, limited host/emitter for compatible offline apps. A PDF viewer's JavaScript/form support is not a general Wasm runtime or native GPU. The emitter must reject network/GPS/etc. capabilities the selected PDF host cannot provide.
 - **Conventional network apps:** `net_egress` and related capabilities mediate allowed HTTPS/API behavior. An app may keep its existing login and backend; Mycelium does not remove that service's requirements.
 
-## 3. Execution plan — 14-week target
+## 3. Security foundation and release gates
+
+Security is a foundational architecture constraint, not a later hardening sprint. The controls below are proposed work, not working guarantees. The security model and threat assumptions are captured in [`MYCELIUM-UNDERSTANDING.md`](MYCELIUM-UNDERSTANDING.md#security-is-part-of-the-architecture-not-a-feature-toggle); this roadmap turns them into gates that can block a release.
+
+### Minimum security gates before untrusted apps execute
+
+- **Format and verification:** specify a canonical, versioned package envelope and signed manifest; bound the minimal parser; reject ambiguous encodings, unknown critical fields, oversized/deep structures, invalid signatures, bad hashes, unauthorized keys, and revoked releases. Authenticate before complex decoding/execution. Fuzz envelope/manifest and artifact decoders.
+- **Capability boundary:** no ambient filesystem/network/device/identity authority for guest code. Default new apps to zero network/sensors and isolated app storage. Define a least-privilege manifest, host-mediated calls, visible capability diffs, trusted permission/signing UI, and explicit unsupported-capability failures. Test that denied calls and changed manifests actually fail safely.
+- **Abuse cases:** assess phishing, fake login/payment UI, permitted-egress exfiltration, LAN/loopback pivoting, cross-app tracking, spam, UI lockout, malware/contraband distribution, and publisher impersonation. For egress, enforce exact scopes at the actual connection and recheck DNS answers, IPv4/IPv6, redirects, retries, and proxies; allow intranet exceptions only as explicit scoped grants. Avoid trusting a preflight hostname check alone.
+- **Execution limits:** isolate guest code, bound package/module parsing and decompressed size before allocation/instantiation, set memory/table/instance/stack and instruction-fuel limits, and separately bound host-call bytes, blocking work, clocks, concurrency, background time, egress, storage, and GPU resources. Demonstrate quota exhaustion and cancellation without host failure. Fuel alone is not a wall-clock timeout; verify behavior for the pinned runtime version.
+- **Host-specific formats and UI:** PDF/media emitters default to offline/static content, with no arbitrary raw script, external navigation, or privileged calls; test the actual reader and treat the PDF parser as an attack surface. A standalone HTML banner is not trusted if app content can draw over/replace it; trusted identity and consent must be host/browser chrome or a separate privileged surface. Maintain non-interceptable host stop/back/safe-mode paths where platform APIs permit.
+- **Crypto protocol:** choose versioned algorithm identifiers, canonical signed bytes, key roles/lifecycle, and a reviewed suite. Evaluate PQ key-establishment and release-signature migration separately; no bespoke hybrid combiner. Verify negotiated transport behavior and fallback where applicable. A standardized primitive or crate is not evidence of a secure protocol or audited implementation.
+- **Supply chain and recovery:** bind attestations/reproducible-build evidence to exact artifact digests; document key rotation, revocation, recovery, and clone/phishing mitigations. Add per-app storage isolation and state the limits of encryption and deletion.
+- **Tier-specific claims:** test and publish separate security/capability matrices for native, browser, and PDF/media hosts. Never inherit native guarantees for a browser or a viewer-specific document host.
+
+**Release gate:** before any public untrusted-app execution, threat-model and format review, negative/fuzz tests for parsers and verification, capability isolation and abuse-case tests (including egress/LAN boundaries), resource exhaustion and recovery tests, dependency review, no-auto-seeding defaults, an abuse-report/takedown process, and a documented incident/revocation path must pass for the exact host/runtime configuration. A gate pass demonstrates only the tested properties—not absence of vulnerabilities or benign app behavior. Independent crypto/protocol review is required before production security claims.
+
+### Research basis and scope
+
+As checked on 2026-12-18, NIST has finalized [ML-KEM (FIPS 203)](https://csrc.nist.gov/pubs/fips/203/final), [ML-DSA (FIPS 204)](https://csrc.nist.gov/pubs/fips/204/final), and [SLH-DSA (FIPS 205)](https://csrc.nist.gov/pubs/fips/205/final), and [SP 800-227](https://csrc.nist.gov/pubs/sp/800/227/final) provides KEM and hybrid guidance. TLS hybrid group X25519MLKEM768 is specified in [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html), but a TLS feature does not imply Mycelium transport support or apply outside the specified protocol. The [rustls project](https://github.com/rustls/rustls) documents PQ key-exchange support as provider/version dependent; RustCrypto [ml-kem](https://docs.rs/ml-kem/latest/ml_kem/) and [ml-dsa](https://docs.rs/ml-dsa/latest/ml_dsa/) document that those implementations have not been independently audited. [Wasmi](https://docs.rs/wasmi/latest/wasmi/struct.Config.html) provides fuel configuration and a [resource limiter](https://docs.rs/wasmi/latest/wasmi/struct.Store.html), but neither is a wall-clock guarantee. [W3C WebAssembly security](https://webassembly.org/docs/security/), the [WASI interfaces](https://github.com/WebAssembly/WASI), and [Wasmtime's security model](https://docs.wasmtime.dev/security.html) document sandbox/import boundaries; [iroh's security/privacy notes](https://docs.iroh.computer/concepts/security-privacy) document metadata exposure. The [OWASP SSRF guidance](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html) explains why domain allowlists alone do not stop DNS rebinding and why redirects/connection-time destination checks matter; [Unicode UTS #39](https://www.unicode.org/reports/tr39/) provides identifier/confusable mechanisms; [W3C fingerprinting guidance](https://www.w3.org/TR/fingerprinting-guidance/) recommends minimizing exposed entropy. [Apple's App Review Guidelines](https://developer.apple.com/app-store/review/guidelines/) and [Google Play's malware](https://support.google.com/googleplay/android-developer/answer/9888380) and [device/network abuse](https://support.google.com/googleplay/android-developer/answer/16559646) policies establish that third-party content/runtime execution and distribution remain platform-policy risks, not a “neutral launcher” safe harbor. The [Rust Fuzz Book](https://rust-fuzz.github.io/book/cargo-fuzz.html) documents cargo-fuzz/libFuzzer as a fuzzing tool, not exhaustive proof. These sources inform design; they are not an audit or a claim that Mycelium already implements these controls.
+
+## Engineering candidate shortlist (research snapshot: 2026-12-18)
+
+This is a research shortlist, not a dependency decision. Before adoption, pin versions and verify license obligations, current maintenance/releases/advisories, target-platform support, API fit, and transitive dependencies. A library's properties do not automatically become Mycelium guarantees.
+
+| Need | Candidate | Roadmap use and caveat |
+| --- | --- | --- |
+| Runtime | [Wasmi](https://github.com/wasmi-labs/wasmi) vs. [Wasmtime](https://github.com/bytecodealliance/wasmtime) (including Pulley tradeoffs) | Benchmark the same constrained fixture. Prefer Wasmi as the first no-JIT spike; evaluate Wasmtime where component/WASI support or measured performance warrants it. Fuel is not a wall-clock limit, and neither runtime defines Mycelium policy. |
+| ABI / component tooling | [WIT and `wit-bindgen`](https://github.com/bytecodealliance/wit-bindgen), [wasm-tools](https://github.com/bytecodealliance/wasm-tools) | Use as interface/binding and module validation/inspection candidates, not as an execution host or complete sandbox. `cargo-component` is unmaintained; use native Rust `wasm32-wasip2` for the broad-support baseline, or consider `wasm32-wasip3` only after runtime and WIT compatibility testing. |
+| Language toolchains | [Emscripten](https://github.com/emscripten-core/emscripten), [wasi-sdk](https://github.com/WebAssembly/wasi-sdk), [Pyodide](https://github.com/pyodide/pyodide), [RustPython](https://github.com/RustPython/RustPython) | Emscripten suits browser-oriented C/C++ ports; wasi-sdk targets WASI; Pyodide is the CPython/browser path to test with real packages; RustPython is an experimental compatibility/packaging path. Choose one secondary-language spike; none makes arbitrary native apps portable unchanged. |
+| Distribution building blocks | [Iroh](https://github.com/n0-computer/iroh), [PKARR](https://github.com/pubky/pkarr), [BLAKE3/Bao](https://github.com/BLAKE3-team/BLAKE3) | Evaluate separately for transport, discovery, and content integrity/verified streaming. They do not replace ledger authority, durable storage, identity policy, or availability design; document relay and peer metadata exposure. |
+| Update metadata | [`tough` / TUF](https://github.com/awslabs/tough) | Evaluate for secure update/repository metadata if it fits release roles and recovery semantics; use a current patched release and keep it distinct from the chain-backed identity/authority design. |
+| UI / graphics | [wgpu/Naga](https://github.com/gfx-rs/wgpu), [egui](https://github.com/emilk/egui), [Tauri](https://github.com/tauri-apps/tauri), [Slint](https://github.com/slint-ui/slint) | Select only after native/browser fixture needs are known. Validate shader/resource boundaries; configure webview capabilities narrowly; confirm Slint's applicable license terms and platform support. |
+| Development checks | [Clippy](https://github.com/rust-lang/rust-clippy), [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) | Add linting, dependency license/advisory/source checks, and fuzzing for hostile package/ABI inputs as CI permits. These are useful checks, not a security certification; cargo-fuzz has platform/toolchain requirements. |
+
+## 4. Execution plan — 14-week target
 
 The weeks are a staged target, not a guarantee. Each phase has an exit gate. If a gate fails, narrow the feature or revise the ABI before stacking more infrastructure on top.
 
@@ -77,33 +114,41 @@ The weeks are a staged target, not a guarantee. Each phase has an exit gate. If 
 **Bottleneck:** establish what can actually compile, execute, and travel through the intended hosts.
 
 - Bootstrap GitHub Actions as the Rust compiler/test environment. This checkout currently has no local `rustc`/`cargo`, Cargo workspace, or CI workflow.
-- In parallel, run minimal feasibility spikes: Rust Wasm through Wasmi into a native host; C++ game-style framebuffer into that host; and a PDFium-compatible script/frame experiment. Check browser single-file loading and network/CORS constraints instead of assuming double-clicked HTML behaves like an HTTP-served page.
+- Run a short runtime comparison using the same constrained Rust Wasm fixture: Wasmi as the no-JIT candidate and Wasmtime/Pulley as the alternative if component/WASI support or measured performance requires it. Record target/device, startup and steady-state cost, memory use, supported imports/features, and behavior under fuel/resource exhaustion; choose no runtime based on assumed 120 FPS or sandbox guarantees.
+- Validate a Rust guest/native host path and a C++ framebuffer fixture; separately test a browser emitter/host and a PDFium-compatible script/frame experiment. A PDF viewer is not assumed to host general Wasm. Check browser loading, server/CORS, and the exact target's capabilities.
+- Use `wasm-tools` for module/component inspection and validation and evaluate WIT/`wit-bindgen` only where they help define the ABI. Do not add `cargo-component` to a new workflow: its repository marks it unmaintained and recommends native `wasm32-wasip2`/`wasm32-wasip3` Cargo targets for Rust components. Verify target, WIT package, and runtime compatibility together; prefer `wasm32-wasip2` for broader runtime support unless a tested need justifies Preview 3.
+- Choose one secondary language spike based on the demo: Emscripten for browser-oriented C/C++ ports; wasi-sdk for a WASI C/C++ toolchain; Pyodide for CPython and a tested package set in a browser; RustPython only as a compatibility/packaging experiment. Record native dependency, API, license, and platform gaps instead of promising universal source compatibility.
 - Audit candidate Holonomy components and their actual maturity/API before reuse. Do not import security claims or code based on a brainstorm alone.
-- Decide the first ABI boundary, canonical manifest encoding, hash/signature suite, target matrix, and ledger fields. Keep these decisions small and written down.
+- Write the first threat model and trust-boundary diagram: attacker capabilities, assets, trusted components, out-of-scope risks, and per-host assumptions. Use the six-resource abuse review (compute, memory/storage, network, UI/attention, identity/privacy, external/legal impact) for each proposed capability; explicitly cover malicious apps, parsers, users, peers, publishers, relays, and compromised keys.
+- Decide the first ABI boundary, canonical manifest encoding, versioned hash/signature suite, target matrix, and ledger fields. Specify key roles, rotation/revocation/recovery, minimal bounded envelope parsing, capability IDs, and resource ceilings. Keep decisions small and written down; crypto suite selection requires protocol-aware review.
 
-**Exit gate:** CI can compile and report results; feasibility results identify a working first path for native, browser, and PDF, or clearly identify what must change.
+**Exit gate:** CI can compile and report results; feasibility results identify a working first path for native, browser, and PDF, or clearly identify what must change. The threat model, trust boundaries, draft capability policy, package verification order, crypto-agility/versioning plan, and minimum resource limits are reviewed before implementation choices harden.
 
 ### Phase 1 — Weeks 1–3: build the portable core
 
 **Bottleneck:** one verifiable app contract that works for different languages.
 
 - Define and version the first Mycelium ABI and capability manifest.
-- Define the minimum Spore package, canonical encoding, artifact commitment, publisher signing, and verification rules.
-- Implement the developer CLI path: `mycelium init`, `build`, and `run`.
-- Implement one reference native host with an interpreter and both a structured UI path and framebuffer path as required by the fixtures.
+- Define the minimum Spore package, canonical encoding, bounded envelope parser, artifact commitment, publisher signing, and verify-before-complex-parse rules. Document that minimal safe parsing is still required before verification.
+- Define a capability manifest and trusted host permission flow; include per-release capability diffs and explicit denial behavior. A new app starts with zero network/sensor authority; storage is app-isolated, and user identity is not exposed absent a host-mediated consent flow.
+- Define key roles, algorithm identifiers, rotation/revocation/recovery, and a cryptographic migration policy. Evaluate standardized PQ algorithms without claiming an unaudited implementation is production-ready.
+- Implement the integration and post-development CLI path: `mycelium init` adds/configures Mycelium support in an existing app project (it does not generate the app itself); after the developer has built the app in their chosen language/framework, `mycelium build` produces a supported Mycelium realization, and `mycelium run` tests it in a compatible host. Exact commands remain provisional.
+- Add Clippy and cargo-deny checks to CI when the Rust workspace exists; configure allowed licenses/advisories intentionally rather than suppressing findings wholesale. Add cargo-fuzz targets for package/manifest and ABI boundaries when the available CI toolchain/platform supports them.
+- Implement one reference native host with the selected, benchmarked interpreter and both a structured UI path and framebuffer path as required by the fixtures. Keep the renderer/UI choice provisional until a fixture and target matrix justify wgpu/egui or another toolkit.
 - Use small test programs to validate the toolchain, including a minimal Rust app and a minimal C/C++ program. These are Mycelium test fixtures, not replacements for the developer's existing projects.
 - Specify ledger identity/release/capability events now, with an adapter boundary so implementation choices do not leak through the whole tool.
 
-**Exit gate:** the same native reference host verifies and runs a Rust fixture and C/C++ framebuffer fixture; altered artifacts or missing capabilities are rejected; CI reproduces the builds.
+**Exit gate:** the same native reference host verifies and runs a Rust fixture and C/C++ framebuffer fixture; altered artifacts, malformed/oversized manifests, revoked/unauthorized keys, and missing capabilities are rejected; denied guest host calls cannot escape; CI records reproducible-build results where achievable. These tests validate their cases only, not general app safety.
 
 ### Phase 2 — Weeks 4–6: prove multiple manifestations
 
 **Bottleneck:** make a portable realization run in genuinely different hosts.
 
 - Add a browser emitter/host for the ABI, with feature detection and a clear `serve` path when local-file browser security prevents direct loading.
-- Add a PDF emitter only for capabilities that the tested PDF reader can support. Test the actual selected PDF engine and an offline USB workflow.
+- Add a PDF emitter only for capabilities that the tested PDF reader can support. Test the actual selected PDF engine and an offline USB workflow; initial output is static/offline and must not silently embed arbitrary raw JavaScript, external navigation, or executable polyglots.
 - Build a target/capability compatibility report: e.g. an offline game can be emitted to PDF; an app requiring HTTPS or GPS cannot unless a specific host supplies those capabilities.
-- Add conformance tests for native and browser hosts; record unavoidable host differences instead of promising byte-for-byte identical behavior where impossible.
+- Add conformance and negative security tests for native and browser hosts; test permission denial, origin boundaries, package parsing, resource exhaustion, and capability differences. For any network proxy, exercise IPv4/IPv6 loopback/private/link-local/metadata denial, DNS rebinding, redirects, retries, and proxy paths, plus explicit scoped intranet exceptions. Record host-specific controls and limitations rather than promising byte-for-byte identical behavior where impossible.
+- Publish separate, tested capability/security matrices for native, browser, and PDF; a PDF/media target defaults to no privileged capabilities and inherits no native-host security claims.
 
 **Exit gate:** a C/C++ game fixture runs in native and browser hosts and, if the tested PDF route is viable, as an offline PDF; the PDF target refuses unsupported capabilities. Produce instructions so the developer can later try Mycelium against their own projects.
 
@@ -112,8 +157,9 @@ The weeks are a staged target, not a guarantee. Each phase has an exit gate. If 
 **Bottleneck:** make signed apps discoverable and retrievable without a single mandatory app store or artifact server.
 
 - Add `mycelium push` and an initial node/client flow.
-- Use signed discovery records (candidate: PKARR) as a fast location layer and peer transfer (candidate: Iroh) for content-addressed chunks; verify every retrieved artifact against the release commitment.
-- Add cache and offline behavior; define relay/mirror fallback instead of promising every peer is always online.
+- Use signed discovery records (candidate: PKARR) as a location layer and peer transfer (candidate: Iroh) for content-addressed chunks; use BLAKE3/Bao only if selected by the reviewed content-integrity/streaming design. Verify retrieved artifacts against the authorized release commitment. Discovery, transport, digest verification, durable storage, and ledger authorization remain distinct responsibilities.
+- Evaluate TUF/`tough` only if it complements the release/update metadata model; select a current patched version and test its roles, expiry, delegation, and recovery behavior. It does not replace chain-backed Mycelium identity/authority or establish that an app is safe.
+- Add cache and offline behavior; define relay/mirror fallback instead of promising every peer is always online. No background download, cache, or seeding of unchosen apps on ordinary user devices; make pinning, retention, and seeding separate explicit/revocable settings. Document direct-peer IP disclosure, relay-visible metadata, relay/operator trust, and availability limits; test the selected transport's actual configuration.
 - Support ordinary app networking through explicit host capabilities and test with a mock app using a normal email-login flow and HTTPS test API. No custom backend or P2P rewrite is required for this case.
 - Build the minimal native host UX only to the degree needed to discover, verify, run, and pin Mycelium apps; the launcher remains a client, not the product definition.
 - Start mobile-host feasibility/policy checks early in this phase. iOS JIT constraints and app distribution rules are separate problems; do not promise App Store acceptance or 120 FPS without device tests.
@@ -125,13 +171,16 @@ The weeks are a staged target, not a guarantee. Each phase has an exit gate. If 
 **Bottleneck:** turn Mycelium's trust claims into independently checkable history and demonstrate one unconventional hardware/media capability.
 
 - Deploy a minimal registry on an existing chain/test network: app identity/name binding, authorized publisher/key changes, release-root and capability-manifest commitments, and revocation. Keep the contract small; do not create a token economy unless anti-spam tests establish a need.
-- Have the client verify a release against the chain record before execution. Add capability-diff warnings and a basic signed attestation format for exact artifact hashes.
+- Have the client verify a release against the chain record before execution. Add capability-diff warnings and a basic signed attestation format for exact artifact hashes; define revocation freshness and failure behavior.
+- Before any public untrusted-app execution, pass the release gate above for the exact host/runtime: threat-model review, parser fuzz/negative tests, capability isolation, fuel plus resource/host-call exhaustion tests, dependency review, and an incident/revocation runbook. Commission independent review before making production security claims.
+- Define a vulnerability disclosure route, abuse-report/takedown process, blocklist update/appeal path, publisher response and revocation workflow, and user notice. Treat reputation/blocklists as imperfect signals (false positives and negatives), not as malware scanning or a substitute for isolation. Review store rules for every intended mobile distribution route; store approval is not guaranteed.
+- Keep PQ transport integration and PQ publisher-signature migration as separately scoped decisions. Record actual negotiated key exchange, fallback, signature profile, and tested platforms; do not call a deployment post-quantum protected based only on available algorithms.
 - Select **one** unconventional experiment for this milestone—preferably offline optical Spore ingestion for a small package, or a PNG/PDF carrier experiment—and measure transfer, error correction, content preservation, and safe explicit handoff. NFC is suited to discovery/pairing; do not assume it is the bulk-data channel.
 - Write the next-stage experiments for hardware-tethered ephemeral execution and cross-device compute/state migration. Do not claim zero residue, secure deletion, or millisecond migration until hardware and OS behavior have been measured.
 
-**Exit gate:** release identity and history are checked against a real chain; at least one unconventional hardware/media path has an end-to-end measured prototype; unsupported or unverified cases remain visibly unsupported.
+**Exit gate:** release identity and history are checked against a real chain; at least one unconventional hardware/media path has an end-to-end measured prototype; security checks pass for the exact release candidate and tested host matrix; unsupported or unverified cases remain visibly unsupported. Chain-backed authority is not a safety verdict, and no execution claim outruns its tests.
 
-## 4. What the developer should be able to try
+## 5. What the developer should be able to try
 
 At the end of this roadmap, the deliverable is Mycelium itself: a CLI, package/ABI definition, verifier, reference hosts, network/ledger clients, build workflow, and clear limitations. The developer can then apply it to their existing C++ game and Rust app.
 
@@ -144,7 +193,7 @@ A successful test should make the intended distinction clear:
 - no separate OS installer is needed for each Mycelium app, though a Mycelium host may need to be installed on an OS;
 - existing platform-specific apps still need a compatible realization or adapter.
 
-## 5. Unconventional capability track
+## 6. Unconventional capability track
 
 The guiding principle should continuously generate experiments, not just conventional feature work. Candidate directions from the brainstorms include:
 
@@ -156,7 +205,7 @@ The guiding principle should continuously generate experiments, not just convent
 
 Choose experiments by leverage: does combining existing hardware with Mycelium create a capability people could not practically access before? Keep the scientific claim, protocol requirements, security boundary, and demo result separate.
 
-## 6. Non-goals and guardrails for this roadmap
+## 7. Non-goals and guardrails for this roadmap
 
 - Do not build a custom compiler or custom Layer-1 consensus network for the first working path.
 - Do not make the app launcher, web page, PDF, blockchain, or Wasm the definition of Mycelium.
