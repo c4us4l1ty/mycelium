@@ -37,7 +37,7 @@ The displayed values are schema illustrations only; this repository does not inc
 - Canonicalize only `payload` with RFC 8785 JSON Canonicalization Scheme (JCS).
 - Compute `release_hash = SHA-256(canonical_payload)`.
 - Sign the same canonical payload bytes with Ed25519.
-- The host must have an independently trusted `PublisherPublicKey` for `key_id`; a public key shipped beside its own signature is not a trust anchor.
+- The host must have an independently trusted `PublisherPublicKey` for `key_id`; a public key shipped beside its own signature is not a trust anchor. The proposed local app/key binding is described in `trust-pin-v0.md`; it is not a trust-store lifecycle or root of trust.
 - Before runtime instantiation, verify the publisher key identity, signature, release hash, artifact size, and artifact SHA-256. Minimal bounded parsing is still required before verification.
 - Artifact paths are relative to the release origin; reject absolute, parent-traversal, encoded/ambiguous, or cross-origin paths.
 

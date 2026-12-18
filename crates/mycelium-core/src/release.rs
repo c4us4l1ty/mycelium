@@ -6,6 +6,7 @@ use thiserror::Error;
 pub const RELEASE_FORMAT: &str = "mycelium.release.v0";
 pub const HOST_ABI: &str = "mycelium.host.v0";
 pub const PUBLISHER_KEY_FORMAT: &str = "mycelium.publisher-key.v0";
+pub const TRUST_PIN_FORMAT: &str = "mycelium.trust-pin.v0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +74,16 @@ pub struct PublisherPublicKey {
     pub public_key: String,
 }
 
+/// An expected app/key binding supplied by a host's independent trust store.
+/// The record is not self-authenticating; its source must already be trusted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublisherTrustPin {
+    pub format: String,
+    pub app_id: String,
+    pub key_id: String,
+}
+
 #[derive(Debug, Error)]
 pub enum ReleaseError {
     #[error("invalid release: {0}")]
@@ -85,6 +96,10 @@ pub enum ReleaseError {
     InvalidPublicKey,
     #[error("publisher key ID does not match the trusted key")]
     KeyIdMismatch,
+    #[error("release app ID does not match the host's pinned app ID")]
+    AppIdentityMismatch,
+    #[error("trust pin format or key identity is invalid")]
+    InvalidTrustPin,
     #[error("release hash does not match the canonical payload")]
     ReleaseHashMismatch,
     #[error("signature is not valid for this payload")]
@@ -168,6 +183,15 @@ impl ReleasePayload {
             }
         }
         Ok(())
+    }
+}
+
+impl PublisherTrustPin {
+    pub fn validate(&self) -> Result<(), ReleaseError> {
+        if self.format != TRUST_PIN_FORMAT || !is_lowercase_hex(&self.key_id, 64) {
+            return Err(ReleaseError::InvalidTrustPin);
+        }
+        validate_app_id(&self.app_id)
     }
 }
 
@@ -284,6 +308,24 @@ pub fn verify_release_artifact(
 ) -> Result<(), ReleaseError> {
     verify_release(release, trusted_key)?;
     verify_artifact(release, artifact)
+}
+
+/// Verify app identity, publisher key pin, signature, and artifact bytes.
+/// The pin must come from a trust source independent of the release itself.
+pub fn verify_pinned_release_artifact(
+    release: &SignedRelease,
+    pin: &PublisherTrustPin,
+    trusted_key: &PublisherPublicKey,
+    artifact: &[u8],
+) -> Result<(), ReleaseError> {
+    pin.validate()?;
+    if release.payload.app.id != pin.app_id {
+        return Err(ReleaseError::AppIdentityMismatch);
+    }
+    if pin.key_id != trusted_key.key_id || pin.key_id != release.signature.key_id {
+        return Err(ReleaseError::KeyIdMismatch);
+    }
+    verify_release_artifact(release, trusted_key, artifact)
 }
 
 fn key_id(raw_public_key: &[u8; 32]) -> String {
@@ -472,6 +514,38 @@ mod tests {
         assert!(!is_lowercase_hex("0123ABCDEF", 10));
         assert!(!is_lowercase_hex("0123abcdeg", 10));
         assert!(!is_lowercase_hex("0123abcd", 10));
+    }
+
+    #[test]
+    fn pinned_verification_binds_app_id_key_and_artifact() {
+        let bytes = b"pinned release artifact";
+        let mut payload = payload();
+        payload.artifact.size = bytes.len() as u64;
+        payload.artifact.sha256 = artifact_sha256(bytes);
+        let key = SigningKey::from_bytes(&[13u8; 32]);
+        let (release, publisher) = sign_release(payload, &key).unwrap();
+        let pin = PublisherTrustPin {
+            format: TRUST_PIN_FORMAT.into(),
+            app_id: release.payload.app.id.clone(),
+            key_id: publisher.key_id.clone(),
+        };
+        verify_pinned_release_artifact(&release, &pin, &publisher, bytes).unwrap();
+
+        let mut wrong_app_pin = pin.clone();
+        wrong_app_pin.app_id = "studio.other-app".into();
+        assert!(matches!(
+            verify_pinned_release_artifact(&release, &wrong_app_pin, &publisher, bytes),
+            Err(ReleaseError::AppIdentityMismatch)
+        ));
+
+        let other_key = SigningKey::from_bytes(&[14u8; 32]);
+        let other_publisher = PublisherPublicKey::from_verifying_key(&other_key.verifying_key());
+        let mut wrong_key_pin = pin;
+        wrong_key_pin.key_id = other_publisher.key_id;
+        assert!(matches!(
+            verify_pinned_release_artifact(&release, &wrong_key_pin, &publisher, bytes),
+            Err(ReleaseError::KeyIdMismatch)
+        ));
     }
 
     #[test]

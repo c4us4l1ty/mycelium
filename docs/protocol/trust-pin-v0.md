@@ -1,0 +1,17 @@
+# Local publisher trust pin v0 (proposal)
+
+A trust pin binds one exact app ID to one exact publisher public-key ID:
+
+```json
+{
+  "format": "mycelium.trust-pin.v0",
+  "app_id": "studio.delivery-client",
+  "key_id": "lowercase SHA-256 fingerprint of the raw Ed25519 public key"
+}
+```
+
+The machine-readable schema is `schema/trust-pin-v0.schema.json`. The core API `verify_pinned_release_artifact` checks that a release claims the pinned app ID, that both the release and supplied public key use the pinned key ID, that the signature is valid, and that artifact size and digest match.
+
+**This pin format is not self-authenticating.** Loading a pin from the release directory, or trusting it merely because it validates against the schema, establishes no authority. A host must obtain the initial pin through an independent trust action (for example, a user-confirmed fingerprint or a host operator's curated configuration) and protect its local trust store. No automatic first-use trust is implied.
+
+This proposal supports only a fixed app/key binding. Key rotation, recovery, revocation, expiry, rollback prevention, trust-store migration, and any ledger/domain delegation are not defined or implemented. Hosts must not silently replace a pin when a release presents a new key; that requires a separately designed trust transition. The publisher-key ID is an identity fingerprint, not a judgment that the publisher or code is safe.
