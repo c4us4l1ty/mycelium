@@ -24,7 +24,7 @@ The current target is `wasm32-unknown-unknown` with ABI `mycelium.host.v0`. The 
 
 ## Build and test
 
-Rust 1.82+ and Cargo are required:
+Rust 1.85+ and Cargo are required:
 
 ```sh
 cargo test --workspace
