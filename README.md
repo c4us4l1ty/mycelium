@@ -17,7 +17,7 @@ This is **not yet a complete Mycelium runtime or production system**. A native/b
 
 1. In an existing app repository, run `mycelium init` and configure its existing build command and Wasm artifact path.
 2. Integrate the Mycelium SDK/ABI into that app.
-3. Run the configured project build through `mycelium build`, which validates the module and emits `dist/mycelium/` containing a signed release descriptor, publisher public key, and Wasm artifact.
+3. Run the configured project build through `mycelium build`, which validates the module and emits `dist/mycelium/` containing a signed release descriptor, publisher public key, and Wasm artifact. The release directory must not already exist: output is staged and published as a complete directory, and existing output is not overwritten.
 4. Publish that release directory at a developer-controlled origin. Hosts will resolve and verify it at launch; they do not install a separate per-app OS package.
 
 The current target is `wasm32-unknown-unknown` with ABI `mycelium.host.v0`. The ABI and the host implementation are still under active design.

@@ -12,6 +12,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use wasmparser::{
     CompositeInnerType, ExternalKind, Parser as WasmParser, Payload, TypeRef, ValType, Validator,
 };
@@ -164,11 +165,15 @@ fn init(args: InitArgs) -> Result<()> {
             path.display()
         );
     }
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec_pretty(&config)?;
-    fs::write(&path, [bytes, b"\n".to_vec()].concat())?;
+    let mut bytes = serde_json::to_vec_pretty(&config)?;
+    bytes.push(b'\n');
+    write_new_file(&path, &bytes, 0o644)?;
     println!(
         "Created {}. No application source was generated or changed.",
         path.display()
@@ -180,21 +185,25 @@ fn init(args: InitArgs) -> Result<()> {
 fn keygen(args: KeygenArgs) -> Result<()> {
     let private_path = args.out.with_extension("key");
     let public_path = args.out.with_extension("public.json");
-    if private_path.exists() || public_path.exists() {
+    if path_entry_exists(&private_path) || path_entry_exists(&public_path) {
         bail!("refusing to overwrite existing publisher key files");
     }
-    if let Some(parent) = private_path.parent() {
+    if let Some(parent) = private_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
     let signing_key = SigningKey::generate(&mut OsRng);
     let public_key = PublisherPublicKey::from_verifying_key(&signing_key.verifying_key());
-    let mut private_file = secure_create(&private_path)?;
-    private_file.write_all(&signing_key.to_bytes())?;
-    private_file.sync_all()?;
-    fs::write(
-        &public_path,
-        [serde_json::to_vec_pretty(&public_key)?, b"\n".to_vec()].concat(),
-    )?;
+    let mut public_bytes = serde_json::to_vec_pretty(&public_key)?;
+    public_bytes.push(b'\n');
+    write_new_file(&private_path, &signing_key.to_bytes(), 0o600)?;
+    if let Err(error) = write_new_file(&public_path, &public_bytes, 0o644) {
+        let _ = fs::remove_file(&private_path);
+        return Err(error).context("writing publisher public-key record");
+    }
+
     println!("Created Ed25519 publisher key {}", public_key.key_id);
     println!("Private key: {} (keep secret)", private_path.display());
     println!(
@@ -251,16 +260,7 @@ fn build(args: BuildArgs) -> Result<()> {
     } else {
         root.join(args.out)
     };
-    fs::create_dir_all(&output)?;
-    fs::write(output.join("app.wasm"), &wasm)?;
-    fs::write(
-        output.join("release.json"),
-        [serde_json::to_vec_pretty(&release)?, b"\n".to_vec()].concat(),
-    )?;
-    fs::write(
-        output.join("publisher.public.json"),
-        [serde_json::to_vec_pretty(&public_key)?, b"\n".to_vec()].concat(),
-    )?;
+    let output = publish_release_directory(&output, &wasm, &release, &public_key)?;
     println!(
         "Built {}@{}",
         release.payload.app.id, release.payload.app.version
@@ -316,7 +316,7 @@ fn pin(args: PinArgs) -> Result<()> {
     let key_bytes = read_bounded(&args.key, MAX_PUBLISHER_KEY_RECORD_BYTES)?;
     let public_key: PublisherPublicKey = serde_json::from_slice(&key_bytes)?;
     let pin = create_trust_pin(&args.app_id, &public_key, &args.confirm_key_id)?;
-    if args.out.exists() {
+    if path_entry_exists(&args.out) {
         bail!(
             "refusing to overwrite existing trust pin {}",
             args.out.display()
@@ -329,10 +329,9 @@ fn pin(args: PinArgs) -> Result<()> {
     {
         fs::create_dir_all(parent)?;
     }
-    let mut file = secure_create(&args.out)?;
-    file.write_all(&serde_json::to_vec_pretty(&pin)?)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
+    let mut pin_bytes = serde_json::to_vec_pretty(&pin)?;
+    pin_bytes.push(b'\n');
+    write_new_file(&args.out, &pin_bytes, 0o600).context("writing trust pin")?;
     println!("Created pin for {} with key {}", pin.app_id, pin.key_id);
     println!("Only trust this pin if you compared the fingerprint through an independent channel.");
     Ok(())
@@ -636,22 +635,116 @@ impl EmptyFallback for String {
     }
 }
 
-fn secure_create(path: &Path) -> Result<fs::File> {
+static STAGING_DIRECTORY_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Create a file exclusively, write it completely, and remove partial output on failure.
+fn write_new_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(mode);
     }
-    Ok(options
+    let mut file = options
         .open(path)
-        .with_context(|| format!("creating private key {}", path.display()))?)
+        .with_context(|| format!("creating {} without overwriting", path.display()))?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
+}
+
+fn path_entry_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// Build a release in a staging directory and publish it only after all
+/// three files have been written successfully. Existing output is never intended
+/// to be replaced; the staging directory is a sibling so the final rename stays
+/// on one filesystem.
+fn publish_release_directory(
+    output: &Path,
+    wasm: &[u8],
+    release: &mycelium_core::SignedRelease,
+    public_key: &PublisherPublicKey,
+) -> Result<PathBuf> {
+    if path_entry_exists(output) {
+        bail!(
+            "refusing to overwrite existing release directory {}",
+            output.display()
+        );
+    }
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = output
+        .file_name()
+        .context("release output must name a directory")?;
+    fs::create_dir_all(parent)?;
+
+    let staging = loop {
+        let id = STAGING_DIRECTORY_ID.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{}.mycelium-staging-{}-{id}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("creating release staging directory"),
+        }
+    };
+
+    let write_result = (|| -> Result<()> {
+        write_new_file(&staging.join("app.wasm"), wasm, 0o644)?;
+        let mut release_bytes = serde_json::to_vec_pretty(release)?;
+        release_bytes.push(b'\n');
+        write_new_file(&staging.join("release.json"), &release_bytes, 0o644)?;
+        let mut key_bytes = serde_json::to_vec_pretty(public_key)?;
+        key_bytes.push(b'\n');
+        write_new_file(&staging.join("publisher.public.json"), &key_bytes, 0o644)?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error).context("writing staged release");
+    }
+
+    if path_entry_exists(output) {
+        let _ = fs::remove_dir_all(&staging);
+        bail!(
+            "refusing to overwrite existing release directory {}",
+            output.display()
+        );
+    }
+    if let Err(error) = fs::rename(&staging, output) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error).with_context(|| {
+            format!("publishing staged release to {}", output.display())
+        });
+    }
+    Ok(output.to_path_buf())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_temp_dir(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "mycelium-{label}-{}-{unique}",
+            std::process::id()
+        ))
+    }
 
     fn valid_project_config() -> ProjectConfig {
         ProjectConfig {
@@ -671,6 +764,85 @@ mod tests {
             publisher_key: ".mycelium/publisher.key".into(),
             capabilities: vec![],
         }
+    }
+
+    #[test]
+    fn exclusive_file_writer_never_truncates_existing_files() {
+        let dir = test_temp_dir("exclusive-write");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("important.txt");
+        write_new_file(&path, b"original", 0o600).unwrap();
+        assert!(write_new_file(&path, b"replacement", 0o600).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keygen_creates_private_material_restrictively_and_refuses_overwrite() {
+        let dir = test_temp_dir("keygen");
+        fs::create_dir_all(&dir).unwrap();
+        let args = KeygenArgs {
+            out: dir.join("publisher"),
+        };
+        keygen(KeygenArgs { out: args.out.clone() }).unwrap();
+        let private_path = args.out.with_extension("key");
+        let public_path = args.out.with_extension("public.json");
+        let private_before = fs::read(&private_path).unwrap();
+        let public_before = fs::read(&public_path).unwrap();
+        assert_eq!(private_before.len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&private_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(keygen(args).is_err());
+        assert_eq!(fs::read(&private_path).unwrap(), private_before);
+        assert_eq!(fs::read(&public_path).unwrap(), public_before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn release_publication_stages_all_files_and_refuses_existing_output() {
+        let dir = test_temp_dir("release-output");
+        fs::create_dir_all(&dir).unwrap();
+        let wasm = b"wasm bytes";
+        let key = SigningKey::from_bytes(&[31u8; 32]);
+        let payload = ReleasePayload {
+            format: RELEASE_FORMAT.into(),
+            app: AppIdentity {
+                id: "publisher.test".into(),
+                name: "Test App".into(),
+                version: "0.1.0".into(),
+            },
+            abi: HOST_ABI.into(),
+            target: "wasm32-unknown-unknown".into(),
+            artifact: ArtifactDescriptor {
+                path: "app.wasm".into(),
+                media_type: "application/wasm".into(),
+                size: wasm.len() as u64,
+                sha256: artifact_sha256(wasm),
+            },
+            capabilities: vec![],
+        };
+        let (release, public_key) = sign_release(payload, &key).unwrap();
+        let output = dir.join("release");
+        assert_eq!(
+            publish_release_directory(&output, wasm, &release, &public_key).unwrap(),
+            output
+        );
+        assert_eq!(fs::read(output.join("app.wasm")).unwrap(), wasm);
+        assert!(output.join("release.json").is_file());
+        assert!(output.join("publisher.public.json").is_file());
+        let original = fs::read(output.join("release.json")).unwrap();
+        assert!(
+            publish_release_directory(&output, b"replacement", &release, &public_key).is_err()
+        );
+        assert_eq!(fs::read(output.join("release.json")).unwrap(), original);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
