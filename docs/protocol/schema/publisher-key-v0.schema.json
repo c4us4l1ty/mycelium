@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mycelium:publisher-key:v0:schema",
+  "title": "Mycelium publisher public-key record v0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "key_id", "algorithm", "public_key"],
+  "properties": {
+    "format": { "const": "mycelium.publisher-key.v0" },
+    "key_id": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "Lowercase hex SHA-256 of the decoded raw public key bytes."
+    },
+    "algorithm": { "const": "Ed25519" },
+    "public_key": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "Lowercase hex of the raw 32-byte Ed25519 public key."
+    }
+  }
+}

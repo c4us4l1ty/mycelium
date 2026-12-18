@@ -188,6 +188,9 @@ impl PublisherPublicKey {
                 "unsupported publisher key format or algorithm".into(),
             ));
         }
+        if !is_lowercase_hex(&self.public_key, 64) {
+            return Err(ReleaseError::InvalidPublicKey);
+        }
         let raw: [u8; 32] = hex::decode(&self.public_key)?
             .try_into()
             .map_err(|_| ReleaseError::InvalidPublicKey)?;
@@ -246,6 +249,9 @@ pub fn verify_release(
     if actual_hash != release.release_hash {
         return Err(ReleaseError::ReleaseHashMismatch);
     }
+    if !is_lowercase_hex(&release.signature.value, 128) {
+        return Err(ReleaseError::InvalidSignature);
+    }
     let signature_bytes: [u8; 64] = hex::decode(&release.signature.value)?
         .try_into()
         .map_err(|_| ReleaseError::InvalidSignature)?;
@@ -282,6 +288,13 @@ pub fn verify_release_artifact(
 
 fn key_id(raw_public_key: &[u8; 32]) -> String {
     hex::encode(Sha256::digest(raw_public_key))
+}
+
+fn is_lowercase_hex(value: &str, expected_length: usize) -> bool {
+    value.len() == expected_length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn validate_app_id(id: &str) -> Result<(), ReleaseError> {
@@ -440,6 +453,25 @@ mod tests {
             release_digest(&first).unwrap(),
             release_digest(&reordered).unwrap()
         );
+    }
+
+    #[test]
+    fn publisher_key_rejects_noncanonical_uppercase_hex() {
+        let signing_key = SigningKey::from_bytes(&[0xabu8; 32]);
+        let mut publisher = PublisherPublicKey::from_verifying_key(&signing_key.verifying_key());
+        publisher.public_key.make_ascii_uppercase();
+        assert!(matches!(
+            publisher.to_verifying_key(),
+            Err(ReleaseError::InvalidPublicKey)
+        ));
+    }
+
+    #[test]
+    fn hex_fields_require_lowercase_canonical_encoding() {
+        assert!(is_lowercase_hex("0123abcdef", 10));
+        assert!(!is_lowercase_hex("0123ABCDEF", 10));
+        assert!(!is_lowercase_hex("0123abcdeg", 10));
+        assert!(!is_lowercase_hex("0123abcd", 10));
     }
 
     #[test]

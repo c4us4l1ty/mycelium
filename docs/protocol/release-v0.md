@@ -25,12 +25,12 @@ A release is a JSON envelope with three fields:
   "signature": {
     "algorithm": "Ed25519",
     "key_id": "SHA-256 of raw publisher public key",
-    "value": "hex Ed25519 signature over canonical payload bytes"
+    "value": "lowercase hex Ed25519 signature over canonical payload bytes"
   }
 }
 ```
 
-The displayed values are schema illustrations only; this repository does not include an example app or runnable guest module.
+The displayed values are schema illustrations only; this repository does not include an example app or runnable guest module. Machine-readable JSON Schemas are provided in `schema/release-v0.schema.json` and `schema/publisher-key-v0.schema.json`. They describe the field structure and basic bounds; implementations must still apply the normative validation rules below, including canonical HTTPS-origin and path checks. JSON Schema alone does not establish trust or verify signatures.
 
 ## Canonicalization and verification
 

@@ -9,10 +9,16 @@ use mycelium_core::{
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use wasmparser::{ExternalKind, Parser as WasmParser, Payload, TypeRef, Validator};
+
+const MAX_PROJECT_CONFIG_BYTES: usize = 1024 * 1024;
+const MAX_RELEASE_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+const MAX_PUBLISHER_KEY_RECORD_BYTES: usize = 16 * 1024;
+const MAX_PRIVATE_KEY_BYTES: usize = 32;
+const MAX_WASM_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -178,9 +184,8 @@ fn keygen(args: KeygenArgs) -> Result<()> {
 fn build(args: BuildArgs) -> Result<()> {
     let root = std::env::current_dir()?;
     let config_path = root.join(&args.config);
-    let config: ProjectConfig = serde_json::from_slice(
-        &fs::read(&config_path).with_context(|| format!("reading {}", config_path.display()))?,
-    )?;
+    let config: ProjectConfig =
+        serde_json::from_slice(&read_bounded(&config_path, MAX_PROJECT_CONFIG_BYTES)?)?;
     validate_project_config(&config)?;
     if let Some(command) = &config.build.command {
         let status = Command::new(command)
@@ -194,11 +199,11 @@ fn build(args: BuildArgs) -> Result<()> {
     }
 
     let source = project_path(&root, Path::new(&config.artifact))?;
-    let wasm =
-        fs::read(&source).with_context(|| format!("reading app artifact {}", source.display()))?;
+    let wasm = read_bounded(&source, MAX_WASM_ARTIFACT_BYTES)
+        .with_context(|| format!("reading app artifact {}", source.display()))?;
     validate_guest_module(&wasm)?;
     let key_path = args.key.unwrap_or_else(|| root.join(&config.publisher_key));
-    let seed: [u8; 32] = fs::read(&key_path)
+    let seed: [u8; 32] = read_bounded(&key_path, MAX_PRIVATE_KEY_BYTES)
         .with_context(|| format!("reading publisher key {}", key_path.display()))?
         .try_into()
         .map_err(|_| anyhow::anyhow!("publisher key file must contain exactly 32 raw bytes"))?;
@@ -246,15 +251,17 @@ fn build(args: BuildArgs) -> Result<()> {
 }
 
 fn verify(args: VerifyArgs) -> Result<()> {
-    let release: mycelium_core::SignedRelease = serde_json::from_slice(&fs::read(&args.release)?)?;
-    let public_key: PublisherPublicKey = serde_json::from_slice(&fs::read(&args.key)?)?;
+    let release: mycelium_core::SignedRelease =
+        serde_json::from_slice(&read_bounded(&args.release, MAX_RELEASE_DESCRIPTOR_BYTES)?)?;
+    let public_key: PublisherPublicKey =
+        serde_json::from_slice(&read_bounded(&args.key, MAX_PUBLISHER_KEY_RECORD_BYTES)?)?;
     verify_release(&release, &public_key)?;
     let artifact_path = args
         .release
         .parent()
         .unwrap_or(Path::new("."))
         .join(&release.payload.artifact.path);
-    let artifact = fs::read(&artifact_path)?;
+    let artifact = read_bounded(&artifact_path, MAX_WASM_ARTIFACT_BYTES)?;
     verify_artifact(&release, &artifact)?;
     println!(
         "Verified {}@{}",
@@ -346,6 +353,18 @@ fn validate_guest_module(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if bytes.len() > max_bytes {
+        bail!("{} exceeds the {max_bytes}-byte limit", path.display());
+    }
+    Ok(bytes)
+}
+
 fn project_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     if relative.as_os_str().is_empty() {
         bail!("project artifact path must not be empty");
@@ -403,6 +422,22 @@ fn secure_create(path: &Path) -> Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_reader_rejects_oversized_files() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "mycelium-bounded-read-{}-{unique}",
+            std::process::id()
+        ));
+        fs::write(&path, b"12345").unwrap();
+        assert!(read_bounded(&path, 4).is_err());
+        assert_eq!(read_bounded(&path, 5).unwrap(), b"12345");
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn project_artifact_paths_must_stay_relative_to_the_project() {
