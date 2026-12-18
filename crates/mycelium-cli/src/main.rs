@@ -804,6 +804,49 @@ mod tests {
     }
 
     #[test]
+    fn pin_command_writes_restrictively_and_never_replaces_a_pin() {
+        let dir = test_temp_dir("pin-command");
+        fs::create_dir_all(&dir).unwrap();
+        let signing_key = SigningKey::from_bytes(&[23u8; 32]);
+        let public_key = PublisherPublicKey::from_verifying_key(&signing_key.verifying_key());
+        let key_path = dir.join("publisher.public.json");
+        let mut key_bytes = serde_json::to_vec_pretty(&public_key).unwrap();
+        key_bytes.push(b'\n');
+        fs::write(&key_path, key_bytes).unwrap();
+        let pin_path = dir.join("pin.json");
+        let args = PinArgs {
+            app_id: "publisher.test".into(),
+            key: key_path,
+            confirm_key_id: public_key.key_id.clone(),
+            out: pin_path.clone(),
+        };
+
+        pin(PinArgs {
+            app_id: args.app_id.clone(),
+            key: args.key.clone(),
+            confirm_key_id: args.confirm_key_id.clone(),
+            out: args.out.clone(),
+        })
+        .unwrap();
+        let stored: PublisherTrustPin =
+            serde_json::from_slice(&fs::read(&pin_path).unwrap()).unwrap();
+        assert_eq!(stored.app_id, "publisher.test");
+        assert_eq!(stored.key_id, public_key.key_id);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&pin_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let original = fs::read(&pin_path).unwrap();
+        assert!(pin(args).is_err());
+        assert_eq!(fs::read(&pin_path).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn release_publication_stages_all_files_and_refuses_existing_output() {
         let dir = test_temp_dir("release-output");
         fs::create_dir_all(&dir).unwrap();
