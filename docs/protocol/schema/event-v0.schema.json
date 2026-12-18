@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mycelium:event:v0:schema",
+  "title": "Mycelium host-to-guest event envelope v0",
+  "oneOf": [
+    { "$ref": "#/$defs/button_activate" },
+    { "$ref": "#/$defs/input_change" },
+    { "$ref": "#/$defs/pointer" },
+    { "$ref": "#/$defs/key" },
+    { "$ref": "#/$defs/text_input" },
+    { "$ref": "#/$defs/lifecycle" }
+  ],
+  "$defs": {
+    "base": {
+      "type": "object",
+      "required": ["abi", "type"],
+      "properties": {
+        "abi": { "const": "mycelium.event.v0" }
+      }
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z][A-Za-z0-9_-]*$"
+    },
+    "button_activate": {
+      "allOf": [
+        { "$ref": "#/$defs/base" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "target_id"],
+          "properties": {
+            "abi": { "const": "mycelium.event.v0" },
+            "type": { "const": "button_activate" },
+            "target_id": { "$ref": "#/$defs/id" }
+          }
+        }
+      ]
+    },
+    "input_change": {
+      "allOf": [
+        { "$ref": "#/$defs/base" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "target_id", "value"],
+          "properties": {
+            "abi": { "const": "mycelium.event.v0" },
+            "type": { "const": "input_change" },
+            "target_id": { "$ref": "#/$defs/id" },
+            "value": { "type": "string", "maxLength": 4096 }
+          }
+        }
+      ]
+    },
+    "pointer": {
+      "allOf": [
+        { "$ref": "#/$defs/base" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "phase", "pointer_id", "x", "y", "button", "buttons"],
+          "properties": {
+            "abi": { "const": "mycelium.event.v0" },
+            "type": { "const": "pointer" },
+            "phase": { "enum": ["move", "down", "up", "cancel"] },
+            "pointer_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+            "x": { "type": "integer", "minimum": 0, "maximum": 65535 },
+            "y": { "type": "integer", "minimum": 0, "maximum": 65535 },
+            "button": { "type": "integer", "minimum": -1, "maximum": 4 },
+            "buttons": { "type": "integer", "minimum": 0, "maximum": 31 }
+          }
+        }
+      ]
+    },
+    "key": {
+      "allOf": [
+        { "$ref": "#/$defs/base" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "phase", "code", "repeat", "modifiers"],
+          "properties": {
+            "abi": { "const": "mycelium.event.v0" },
+            "type": { "const": "key" },
+            "phase": { "enum": ["down", "up"] },
+            "code": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "repeat": { "type": "boolean" },
+            "modifiers": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["ctrl", "alt", "shift", "meta"],
+              "properties": {
+                "ctrl": { "type": "boolean" },
+                "alt": { "type": "boolean" },
+                "shift": { "type": "boolean" },
+                "meta": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "text_input": {
+      "allOf": [
+        { "$ref": "#/$defs/base" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "text"],
+          "properties": {
+            "abi": { "const": "mycelium.event.v0" },
+            "type": { "const": "text_input" },
+            "text": { "type": "string", "maxLength": 4096 }
+          }
+        }
+      ]
+    },
+    "lifecycle": {
+      "allOf": [
+        { "$ref": "#/$defs/base" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "state"],
+          "properties": {
+            "abi": { "const": "mycelium.event.v0" },
+            "type": { "const": "lifecycle" },
+            "state": { "enum": ["focus", "blur", "suspend", "resume"] }
+          }
+        }
+      ]
+    }
+  }
+}

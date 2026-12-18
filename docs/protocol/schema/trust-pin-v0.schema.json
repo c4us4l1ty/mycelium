@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mycelium:trust-pin:v0:schema",
+  "title": "Mycelium local publisher trust pin v0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "app_id", "key_id"],
+  "properties": {
+    "format": { "const": "mycelium.trust-pin.v0" },
+    "app_id": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+    },
+    "key_id": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "Lowercase hex SHA-256 key ID matching the independently trusted publisher key record."
+    }
+  }
+}
