@@ -36,7 +36,7 @@ A host must already have an independent trust anchor for the app's current key. 
 5. The Ed25519 signature verifies over the domain-separated canonical payload bytes.
 6. Trust state is updated atomically to the successor key and incremented sequence; an old, skipped, duplicate, or unexpected sequence is rejected.
 
-The expected sequence must come from protected local monotonic state, not the transition document, app, or remote release directory. A host that cannot protect rollback-sensitive state must disclose that limitation and must not claim rollback prevention. The current v0 trust-pin file does not itself store this sequence; hosts need an explicit trust-state representation before they can safely apply transitions.
+The expected sequence must come from protected local monotonic state, not the transition document, app, or remote release directory. A host that cannot protect rollback-sensitive state must disclose that limitation and must not claim rollback prevention. The separate `mycelium.trust-state.v0` representation and CLI preparation commands are specified in [`trust-state-v0.md`](trust-state-v0.md); compatible hosts still need to store and install the returned state atomically in protected storage.
 
 ## CLI tooling
 
