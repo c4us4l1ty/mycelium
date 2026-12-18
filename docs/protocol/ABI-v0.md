@@ -18,13 +18,13 @@ This ABI connects a compiler-produced WebAssembly core module to a Mycelium host
 | Export | Signature | Status |
 | --- | --- | --- |
 | `memory` | WebAssembly memory | Required, one memory |
-| `mycelium_start` | `() -> i32` | Required |
+| `mycelium_start` | `() -> i32` | Required; zero means success, nonzero means startup failure |
 | `mycelium_event` | `(i32, i32) -> ()` | Optional; only valid with both allocator exports |
 | `mycelium_alloc` | `(i32) -> i32` | Optional; part of the all-or-none event-delivery group |
 | `mycelium_dealloc` | `(i32, i32) -> ()` | Optional; part of the all-or-none event-delivery group |
 | `mycelium_stop` | `() -> ()` | Optional |
 
-All guest function signatures are checked exactly. Event delivery is unavailable unless the guest exports all three event/allocation functions and the host supports that profile.
+All guest function signatures are checked exactly. A nonzero `mycelium_start` result is failure: the host must discard submitted UI/frame output and must not dispatch events. Event delivery is unavailable unless the guest exports all three event/allocation functions and the host supports that profile.
 
 ## Host imports
 
@@ -58,7 +58,7 @@ The schema is `schema/ui-v0.schema.json`. The host treats all values as data, co
 
 ## Host-to-guest events
 
-The proposed event schema is `schema/event-v0.schema.json`. Every event has `abi: mycelium.event.v0` and one of the versioned types in that schema: button activation, input change, pointer, key, text input, or lifecycle. Pointer coordinates are unsigned 16-bit normalized viewport coordinates (0 is left/top; 65535 is right/bottom); pointer IDs are host-local. `key.code` follows the `KeyboardEvent.code` naming convention, and modifiers are explicit booleans. Host-specific inputs must be normalized into these forms, bounded by size/rate limits, and delivered only through the complete event-delivery export group. The host serializes an event as UTF-8 JSON, asks `mycelium_alloc` for guest memory, writes the bounded bytes, calls `mycelium_event(ptr, len)`, then calls `mycelium_dealloc(ptr, len)`. These schemas are proposals; conformance tests are required before ABI v0 is stable.
+The proposed event schema is `schema/event-v0.schema.json`. Every event has `abi: mycelium.event.v0` and one of the versioned types in that schema: button activation, input change, pointer, key, text input, or lifecycle. Button/input target IDs must refer to the current UI and the expected enabled control type; hosts reject stale or mismatched targets. Pointer coordinates are unsigned 16-bit normalized viewport coordinates (0 is left/top; 65535 is right/bottom); pointer IDs are host-local. `button` and `buttons` use the DOM PointerEvent convention (`button`: -1 none, 0 primary, 1 auxiliary, 2 secondary, 3 back, 4 forward; `buttons` is the corresponding bitmask). `key.code` follows the `KeyboardEvent.code` naming convention, and modifiers are explicit booleans. Host-specific inputs must be normalized into these forms, bounded by size/rate limits, and delivered only through the complete event-delivery export group. The host serializes an event as UTF-8 JSON, asks `mycelium_alloc` for guest memory, writes the bounded bytes, calls `mycelium_event(ptr, len)`, then calls `mycelium_dealloc(ptr, len)`. These schemas are proposals; conformance tests are required before ABI v0 is stable.
 
 ## Framebuffer rules
 
