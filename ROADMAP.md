@@ -12,11 +12,11 @@ This principle applies to the whole project, not just a “weird targets” feat
 
 ## 1. The ambition
 
-Mycelium is a developer tool and protocol for making applications portable across compatible execution hosts. Developers create their apps as they normally would, in their chosen language and framework, and integrate Mycelium support into the app/project. Once the app is ready, they use Mycelium to build/package/publish a supported realization instead of producing a platform-specific store artifact such as an Android `.aab`. Mycelium is therefore a replacement route for compatible builds and distribution—not a tool that requires developers to author their apps inside a Mycelium-only workflow.
+Mycelium is a developer tool and protocol for making apps work through compatible hosts without requiring a separate user-managed app installation for each app. Developers create their apps as they normally would, in their chosen language and framework, and integrate Mycelium support into the app/project. Once ready, they use Mycelium to produce and publish a supported realization rather than make a platform-specific store artifact such as an Android `.aab`. Mycelium is a way to make conventional app stores optional—not a mandatory replacement store or a Mycelium-only authoring environment.
 
-The intended outcome is that a Mycelium-integrated app can be built into a realization and run, where its capabilities permit, on macOS, iOS, Android, Windows, Linux, browsers, and unconventional hosts such as PDF readers. **The host may need to be installed for each operating system; the application should not need a conventional per-app `.dmg`, `.ipa`, APK, or installer.**
+The user's app is not installed/downloaded as a separate APK, `.aab`, or desktop package. The user opens it through a host: for example, a Mycelium launcher that lists developer-published apps, or a developer's own website/subdomain that embeds or invokes a Mycelium web host. The host itself may need to be installed once. For client-side execution, the app's code/resources still have to be fetched or streamed into the host runtime at launch, at least into memory/transient buffers; persistent cache is optional policy, not the default meaning of “launch without downloading/installing the app.” Strict remote execution would keep code off-device but reintroduce server compute, latency, privacy, availability, and cost tradeoffs.
 
-“Mycelium-integrated” means the developer has added the required Mycelium ABI/SDK/adapter or build integration to the app project. It does not mean an arbitrary existing source project—or an already-compiled `.aab`—becomes portable just by wrapping it. Mycelium needs source/build inputs or a supported intermediate representation to produce its realization. The integration mechanism and exact commands remain to be designed. Mycelium should make the adaptation boundary small and reusable, not claim that OS-specific code disappears.
+“Mycelium-integrated” means the developer has added the required Mycelium ABI/SDK/adapter or build integration to the app project. It does not mean an arbitrary existing source project—or an already-compiled `.aab`—becomes portable just by wrapping it. Mycelium needs source/build inputs or a supported intermediate representation to produce its realization. The integration mechanism and exact commands remain to be designed. The developer can choose their distribution surface: their own domain, a launcher/index, or another compatible host. Each still needs a release location and a compatible runtime; a website/subdomain has ordinary hosting and browser-origin requirements.
 
 Mycelium must support both:
 
@@ -32,15 +32,15 @@ Developer builds app normally in chosen project/language/framework
   └─ adds Mycelium integration (SDK / ABI / adapter / build integration; mechanism TBD)
        └─ when app is ready, invokes Mycelium instead of platform-store packaging
             └─ Mycelium build uses source/build inputs or supported IR
-                 └─ portable app contract (Mycelium ABI)
-                      └─ signed, content-addressed realization package (working name: Spore)
-                           ├─ native Mycelium host
-                           ├─ browser host / web emitter
-                           ├─ constrained PDF emitter / PDF host
-                           └─ future hosts: mobile, documents, media, hardware-linked systems
+                 └─ signed, content-addressed app realization (working name: Spore)
+                      └─ published at developer-chosen origin/source
+                           ├─ optional Mycelium launcher/index → host loads app at launch
+                           ├─ developer website/subdomain → embedded/invoked web host loads app
+                           └─ other compatible hosts → host-specific loading/execution
 
-Mycelium Ledger: identity, authority, release history, capability commitments, revocation
-Distribution mesh: discovery + artifact transfer + caching + optional relays
+Mycelium Ledger: app identity, publisher authority, release/capability commitments, revocation
+Discovery/transport: optional index + developer origins + P2P/mirrors/relays
+Execution: app code/resources loaded into the selected host; no per-app OS package install
 ```
 
 ### Application contract and ABI
@@ -105,6 +105,27 @@ This is a research shortlist, not a dependency decision. Before adoption, pin ve
 | UI / graphics | [wgpu/Naga](https://github.com/gfx-rs/wgpu), [egui](https://github.com/emilk/egui), [Tauri](https://github.com/tauri-apps/tauri), [Slint](https://github.com/slint-ui/slint) | Select only after native/browser fixture needs are known. Validate shader/resource boundaries; configure webview capabilities narrowly; confirm Slint's applicable license terms and platform support. |
 | Development checks | [Clippy](https://github.com/rust-lang/rust-clippy), [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) | Add linting, dependency license/advisory/source checks, and fuzzing for hostile package/ABI inputs as CI permits. These are useful checks, not a security certification; cargo-fuzz has platform/toolchain requirements. |
 
+## CI and delivery strategy (plan for ~30-minute full runs)
+
+A 30-minute comprehensive CI run is acceptable as a safety/release gate but too slow as the only developer feedback loop. Measure actual cold/warm build and test times before tuning; keep a fast local/PR loop, parallelize independent checks, and never skip a required security/release check merely to make CI appear faster.
+
+- **Local inner loop:** provide documented commands for formatting, checking/linting the changed crate, its unit tests, and one ABI/host smoke test. Keep each command narrow and deterministic so developers can iterate without waiting on the full matrix.
+- **Fast PR feedback:** run formatting, changed-crate check/test, relevant compatibility tests, and dependency/license/advisory checks. Use workspace dependency analysis to select affected packages; docs-only edits should run documentation checks rather than rebuild all targets. Set a measured latency goal after the first baseline (initial target: a warm-cache result in single-digit minutes, not a promise).
+- **Full code gate:** split compile/test, ABI conformance, package verification, runtime limits, and target builds into independent parallel jobs. Keep the full suite required before merging changes to the ABI, verifier/parser, runtime, capability enforcement, cryptography, or release/update flow. For other code, retain a protected full-suite/merge-queue policy appropriate to the measured failure risk; do not let a green partial check masquerade as full validation.
+- **Build efficiency:** cache Cargo registry and compiled dependencies with keys tied to the lockfile, toolchain, target, and feature set; evaluate `sccache`/remote build cache and `cargo-nextest` test parallelism. Minimize unnecessary feature/target combinations and avoid rebuilding shared dependencies in serial jobs. Validate that cache hits do not weaken reproducibility or hide stale artifacts.
+- **Scheduled/deep checks:** run longer cross-platform matrices, sustained fuzzing, benchmarks, and testnet integration on a schedule and before release. Any security issue found remains a blocker regardless of which lane detected it; fuzzing is evidence, not proof.
+- **Release lane:** build reproducible release artifacts from a clean pinned environment, verify signatures and release descriptors, and stage against the exact host/runtime versions. Keep production promotion separate from ordinary merges.
+
+### Fastest responsible path to production
+
+1. **Vertical slice first:** one developer-integrated sample app (a fixture used to test Mycelium, not a substitute for the developer's app) built from source in the developer's repo, published to a developer-controlled origin, and launched in a browser host. Demonstrate no per-app OS install, verified runtime loading, and one ordinary HTTPS backend capability.
+2. **Prove the two entry paths:** load the same signed release from both an optional Mycelium launcher and a developer website/subdomain. Add a narrow discovery descriptor; keep the launcher/catalog optional. Do not build a custom app store, broad language matrix, or P2P mesh before this flow works.
+3. **Add trust in parallel, not as a rewrite:** agree on a minimal existing-chain registry record for app/publisher, release hash, capability-manifest hash, and revocation. Implement deterministic local tests first and testnet integration separately; do not make CI depend on a public RPC. Keep the developer's release origin as the artifact source.
+4. **Open controlled beta:** begin with invited publishers and explicit capability grants, tested rollback/revocation, user reporting, and operational monitoring. No auto-seeding or silent persistent caching. Keep mobile-store and jurisdiction requirements explicit for any distributed launcher.
+5. **Production gate:** open publishing/execution only after the exact host/runtime passes threat-model review, malformed-input/fuzz and resource-exhaustion tests, capability-boundary and network-denial tests, dependency review, key recovery/revocation drills, incident response, and independent review of security-critical protocol code. A 30-minute CI gate is cheaper than shipping an unsafe execution boundary.
+
+The existing 14-week outline is a staged target, not a promise. Production timing depends on the integration model, target runtimes, platform policy, ledger choice, team capacity, and evidence from these gates; optimize wall-clock by parallelism and feedback tiers, not by deleting gates.
+
 ## 4. Execution plan — 14-week target
 
 The weeks are a staged target, not a guarantee. Each phase has an exit gate. If a gate fails, narrow the feature or revise the ABI before stacking more infrastructure on top.
@@ -144,7 +165,7 @@ The weeks are a staged target, not a guarantee. Each phase has an exit gate. If 
 
 **Bottleneck:** make a portable realization run in genuinely different hosts.
 
-- Add a browser emitter/host for the ABI, with feature detection and a clear `serve` path when local-file browser security prevents direct loading.
+- Add a browser host that can be embedded/invoked from a developer-controlled website or app-specific subdomain as well as tested standalone. Support non-HTML guest app logic only through a tested compiler/runtime and Mycelium UI/host ABI; validate origin isolation, HTTPS, CSP, CORS, permissions, and safe loading. Check local-file restrictions and document a `serve` path.
 - Add a PDF emitter only for capabilities that the tested PDF reader can support. Test the actual selected PDF engine and an offline USB workflow; initial output is static/offline and must not silently embed arbitrary raw JavaScript, external navigation, or executable polyglots.
 - Build a target/capability compatibility report: e.g. an offline game can be emitted to PDF; an app requiring HTTPS or GPS cannot unless a specific host supplies those capabilities.
 - Add conformance and negative security tests for native and browser hosts; test permission denial, origin boundaries, package parsing, resource exhaustion, and capability differences. For any network proxy, exercise IPv4/IPv6 loopback/private/link-local/metadata denial, DNS rebinding, redirects, retries, and proxy paths, plus explicit scoped intranet exceptions. Record host-specific controls and limitations rather than promising byte-for-byte identical behavior where impossible.
@@ -152,19 +173,22 @@ The weeks are a staged target, not a guarantee. Each phase has an exit gate. If 
 
 **Exit gate:** a C/C++ game fixture runs in native and browser hosts and, if the tested PDF route is viable, as an offline PDF; the PDF target refuses unsupported capabilities. Produce instructions so the developer can later try Mycelium against their own projects.
 
-### Phase 3 — Weeks 7–10: developer workflow and distribution
+### Phase 3 — Weeks 7–10: developer publishing and app-store-optional launch
 
-**Bottleneck:** make signed apps discoverable and retrievable without a single mandatory app store or artifact server.
+**Bottleneck:** let users launch a developer-published app through different hosts without requiring a per-app OS package or one mandatory app store/catalog.
 
-- Add `mycelium push` and an initial node/client flow.
-- Use signed discovery records (candidate: PKARR) as a location layer and peer transfer (candidate: Iroh) for content-addressed chunks; use BLAKE3/Bao only if selected by the reviewed content-integrity/streaming design. Verify retrieved artifacts against the authorized release commitment. Discovery, transport, digest verification, durable storage, and ledger authorization remain distinct responsibilities.
+- Define a signed release descriptor that binds app identity, publisher authority, version, capability manifest, ABI/runtime target, and content hashes to one or more publisher-controlled release origins. Let developers publish directly from their domain/storage; any Mycelium catalog/index is an optional discovery path, not the sole publishing authority.
+- Add a publishing command/client that publishes or registers the descriptor and points to the developer's release location; do not require every publisher to upload app code to a centralized Mycelium server.
+- Support both the user's launcher flow (search, select, open inside the installed host, optional home-screen shortcut) and the developer's website/subdomain flow (page embeds or invokes the Mycelium web host). A pin is a shortcut, not a promise that the app is installed locally.
+- On user launch, retrieve/stream the selected release into the host runtime for client-side execution without creating a separate per-app OS installation. Keep transient buffering distinct from persistent downloads/caches; require explicit policy/consent for persistent pinning or caching. Test cold start, interrupted loads, stale versions, rollback, and offline behavior. If remote execution is offered as an alternative, separately assess compute hosting, latency, privacy, availability, and cost.
+- Use signed discovery records (candidate: PKARR) as an optional location layer and peer transfer (candidate: Iroh) for content-addressed chunks; use BLAKE3/Bao only if selected by the reviewed content-integrity/streaming design. Verify retrieved artifacts against the authorized release commitment. Discovery, transport, digest verification, durable storage, and ledger authorization remain distinct responsibilities.
 - Evaluate TUF/`tough` only if it complements the release/update metadata model; select a current patched version and test its roles, expiry, delegation, and recovery behavior. It does not replace chain-backed Mycelium identity/authority or establish that an app is safe.
 - Add cache and offline behavior; define relay/mirror fallback instead of promising every peer is always online. No background download, cache, or seeding of unchosen apps on ordinary user devices; make pinning, retention, and seeding separate explicit/revocable settings. Document direct-peer IP disclosure, relay-visible metadata, relay/operator trust, and availability limits; test the selected transport's actual configuration.
 - Support ordinary app networking through explicit host capabilities and test with a mock app using a normal email-login flow and HTTPS test API. No custom backend or P2P rewrite is required for this case.
 - Build the minimal native host UX only to the degree needed to discover, verify, run, and pin Mycelium apps; the launcher remains a client, not the product definition.
 - Start mobile-host feasibility/policy checks early in this phase. iOS JIT constraints and app distribution rules are separate problems; do not promise App Store acceptance or 120 FPS without device tests.
 
-**Exit gate:** a published release can be discovered, fetched from a peer or fallback, integrity-checked, capability-checked, and run; the normal HTTPS app path still uses its ordinary backend.
+**Exit gate:** one app can be published at a developer-controlled origin and launched both from a Mycelium launcher and a website/subdomain host; the selected release is verified and loaded into the runtime without a separate per-app OS install or unchosen-app background caching; capability checks and the ordinary HTTPS backend path work. Record the unavoidable runtime transfer and offline/failure behavior.
 
 ### Phase 4 — Weeks 11–14: chain-backed trust and one frontier experiment
 
