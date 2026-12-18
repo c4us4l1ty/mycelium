@@ -12,5 +12,6 @@ pub const EXPORT_ALLOC: &str = "mycelium_alloc";
 pub const EXPORT_DEALLOC: &str = "mycelium_dealloc";
 pub const EXPORT_STOP: &str = "mycelium_stop";
 pub const MAX_UI_JSON_BYTES: usize = 32 * 1024;
+pub const MAX_EVENT_JSON_BYTES: usize = 16 * 1024;
 pub const MAX_LOG_BYTES: usize = 8 * 1024;
 pub const MAX_UI_ELEMENTS: usize = 48;

@@ -54,7 +54,7 @@ The initial view envelope is:
 }
 ```
 
-The schema is `schema/ui-v0.schema.json`. The host treats all values as data, constructs controls through safe APIs, and keeps publisher identity, capability prompts, and recovery UI outside guest control. It rejects duplicate element IDs and treats all text as untrusted plain text, never HTML. A secure password/credential-entry widget, arbitrary URLs, and guest-controlled styling are not part of this initial UI profile; hosts must not present ordinary guest-defined input controls as secure secret-entry UI. The v0 host limits message size, element count, string length, and nesting; unsupported element types fail closed.
+The schema is `schema/ui-v0.schema.json`. Omitted `input_type`, `disabled`, and `required` fields mean `text`, `false`, and `false`, respectively. The host treats all values as data, constructs controls through safe APIs, and keeps publisher identity, capability prompts, and recovery UI outside guest control. It rejects duplicate element IDs and treats all text as untrusted plain text, never HTML. A secure password/credential-entry widget, arbitrary URLs, and guest-controlled styling are not part of this initial UI profile; hosts must not present ordinary guest-defined input controls as secure secret-entry UI. The v0 host limits message size, element count, string length, and nesting; unsupported element types fail closed.
 
 ## Host-to-guest events
 
@@ -73,4 +73,4 @@ A release may declare capabilities, but declaration is only a request. The host 
 
 ## Resource and failure behavior
 
-Hosts must impose limits on module size, memory, UI/frame sizes, event rates, execution fuel/time, and logs. Invalid pointers, malformed JSON, unsupported imports, or exhausted limits should produce a guest failure state without corrupting the host. Fuel alone is not a wall-clock deadline. These are design requirements; they become security claims only after the implementation and tests establish their actual behavior.
+Hosts must impose limits on module size, memory, UI/frame sizes, event rates, execution fuel/time, and logs. The core proposes initial payload ceilings of 32 KiB for UI JSON, 16 KiB for event JSON, 8 KiB per log message, and 48 UI elements; hosts may set lower profile-specific limits. These values are policy constants, not yet proven runtime guarantees. Invalid pointers, malformed JSON, unsupported imports, or exhausted limits should produce a guest failure state without corrupting the host. Fuel alone is not a wall-clock deadline. These are design requirements; they become security claims only after the implementation and tests establish their actual behavior.
