@@ -1,0 +1,13 @@
+[package]
+name = "mycelium-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.82"
+description = "Minimal guest-side bindings for the Mycelium Wasm host ABI"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []

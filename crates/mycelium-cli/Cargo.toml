@@ -1,0 +1,20 @@
+[package]
+name = "mycelium-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mycelium"
+path = "src/main.rs"
+
+[dependencies]
+mycelium-core = { path = "../mycelium-core" }
+anyhow.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasmparser.workspace = true

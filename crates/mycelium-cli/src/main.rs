@@ -1,0 +1,429 @@
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use ed25519_dalek::SigningKey;
+use mycelium_core::{
+    artifact_sha256, sign_release, verify_artifact, verify_release, AppIdentity,
+    ArtifactDescriptor, CapabilityRequest, PublisherPublicKey, ReleasePayload, HOST_ABI,
+    RELEASE_FORMAT,
+};
+use rand_core::OsRng;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use wasmparser::{ExternalKind, Parser as WasmParser, Payload, TypeRef, Validator};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "mycelium",
+    version,
+    about = "Build and verify Mycelium releases from existing app projects"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Add a Mycelium project descriptor to an existing source repository.
+    Init(InitArgs),
+    /// Generate publisher signing keys; private material stays local.
+    Keygen(KeygenArgs),
+    /// Run the configured project build and produce a signed release directory.
+    Build(BuildArgs),
+    /// Verify a release signature and its referenced artifact.
+    Verify(VerifyArgs),
+}
+
+#[derive(Debug, Args)]
+struct InitArgs {
+    #[arg(long)]
+    id: Option<String>,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long, default_value = "build/mycelium.wasm")]
+    artifact: String,
+    #[arg(long, default_value = "mycelium.json")]
+    config: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct KeygenArgs {
+    #[arg(long, default_value = ".mycelium/publisher")]
+    out: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct BuildArgs {
+    #[arg(long, default_value = "mycelium.json")]
+    config: PathBuf,
+    #[arg(long, default_value = "dist/mycelium")]
+    out: PathBuf,
+    #[arg(long)]
+    key: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct VerifyArgs {
+    #[arg(long)]
+    release: PathBuf,
+    #[arg(long)]
+    key: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectConfig {
+    format: String,
+    app: AppIdentity,
+    abi: String,
+    target: String,
+    build: BuildSpec,
+    artifact: String,
+    publisher_key: String,
+    capabilities: Vec<CapabilityRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildSpec {
+    command: Option<String>,
+    args: Vec<String>,
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Commands::Init(args) => init(args),
+        Commands::Keygen(args) => keygen(args),
+        Commands::Build(args) => build(args),
+        Commands::Verify(args) => verify(args),
+    }
+}
+
+fn init(args: InitArgs) -> Result<()> {
+    let root = std::env::current_dir()?;
+    let folder = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("app");
+    let slug = slugify(folder);
+    let id = args.id.unwrap_or_else(|| format!("publisher.{slug}"));
+    let name = args.name.unwrap_or_else(|| folder.to_string());
+    let config = ProjectConfig {
+        format: "mycelium.project.v0".into(),
+        app: AppIdentity {
+            id,
+            name,
+            version: "0.1.0".into(),
+        },
+        abi: HOST_ABI.into(),
+        target: "wasm32-unknown-unknown".into(),
+        build: BuildSpec {
+            command: None,
+            args: vec![],
+        },
+        artifact: args.artifact,
+        publisher_key: ".mycelium/publisher.key".into(),
+        capabilities: vec![],
+    };
+    let path = root.join(args.config);
+    if path.exists() {
+        bail!(
+            "{} already exists; refusing to overwrite it",
+            path.display()
+        );
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(&config)?;
+    fs::write(&path, [bytes, b"\n".to_vec()].concat())?;
+    println!(
+        "Created {}. No application source was generated or changed.",
+        path.display()
+    );
+    println!("Configure build.command/build.args and artifact for your existing project, then run `mycelium keygen`.");
+    Ok(())
+}
+
+fn keygen(args: KeygenArgs) -> Result<()> {
+    let private_path = args.out.with_extension("key");
+    let public_path = args.out.with_extension("public.json");
+    if private_path.exists() || public_path.exists() {
+        bail!("refusing to overwrite existing publisher key files");
+    }
+    if let Some(parent) = private_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let public_key = PublisherPublicKey::from_verifying_key(&signing_key.verifying_key());
+    let mut private_file = secure_create(&private_path)?;
+    private_file.write_all(&signing_key.to_bytes())?;
+    private_file.sync_all()?;
+    fs::write(
+        &public_path,
+        [serde_json::to_vec_pretty(&public_key)?, b"\n".to_vec()].concat(),
+    )?;
+    println!("Created Ed25519 publisher key {}", public_key.key_id);
+    println!("Private key: {} (keep secret)", private_path.display());
+    println!(
+        "Public key:  {} (pin through an independent trust mechanism)",
+        public_path.display()
+    );
+    Ok(())
+}
+
+fn build(args: BuildArgs) -> Result<()> {
+    let root = std::env::current_dir()?;
+    let config_path = root.join(&args.config);
+    let config: ProjectConfig = serde_json::from_slice(
+        &fs::read(&config_path).with_context(|| format!("reading {}", config_path.display()))?,
+    )?;
+    validate_project_config(&config)?;
+    if let Some(command) = &config.build.command {
+        let status = Command::new(command)
+            .args(&config.build.args)
+            .current_dir(&root)
+            .status()
+            .with_context(|| format!("starting configured build command `{command}`"))?;
+        if !status.success() {
+            bail!("configured project build failed with {status}");
+        }
+    }
+
+    let source = project_path(&root, Path::new(&config.artifact))?;
+    let wasm =
+        fs::read(&source).with_context(|| format!("reading app artifact {}", source.display()))?;
+    validate_guest_module(&wasm)?;
+    let key_path = args.key.unwrap_or_else(|| root.join(&config.publisher_key));
+    let seed: [u8; 32] = fs::read(&key_path)
+        .with_context(|| format!("reading publisher key {}", key_path.display()))?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("publisher key file must contain exactly 32 raw bytes"))?;
+    let signing_key = SigningKey::from_bytes(&seed);
+
+    let payload = ReleasePayload {
+        format: RELEASE_FORMAT.into(),
+        app: config.app,
+        abi: config.abi,
+        target: config.target,
+        artifact: ArtifactDescriptor {
+            path: "app.wasm".into(),
+            media_type: "application/wasm".into(),
+            size: wasm.len() as u64,
+            sha256: artifact_sha256(&wasm),
+        },
+        capabilities: config.capabilities,
+    };
+    let (release, public_key) = sign_release(payload, &signing_key)?;
+    let output = if args.out.is_absolute() {
+        args.out
+    } else {
+        root.join(args.out)
+    };
+    fs::create_dir_all(&output)?;
+    fs::write(output.join("app.wasm"), &wasm)?;
+    fs::write(
+        output.join("release.json"),
+        [serde_json::to_vec_pretty(&release)?, b"\n".to_vec()].concat(),
+    )?;
+    fs::write(
+        output.join("publisher.public.json"),
+        [serde_json::to_vec_pretty(&public_key)?, b"\n".to_vec()].concat(),
+    )?;
+    println!(
+        "Built {}@{}",
+        release.payload.app.id, release.payload.app.version
+    );
+    println!("Release digest: {}", release.release_hash);
+    println!("Output directory: {}", output.display());
+    println!(
+        "Publish this directory at a developer-controlled origin; the host loads it when launched."
+    );
+    Ok(())
+}
+
+fn verify(args: VerifyArgs) -> Result<()> {
+    let release: mycelium_core::SignedRelease = serde_json::from_slice(&fs::read(&args.release)?)?;
+    let public_key: PublisherPublicKey = serde_json::from_slice(&fs::read(&args.key)?)?;
+    verify_release(&release, &public_key)?;
+    let artifact_path = args
+        .release
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(&release.payload.artifact.path);
+    let artifact = fs::read(&artifact_path)?;
+    verify_artifact(&release, &artifact)?;
+    println!(
+        "Verified {}@{}",
+        release.payload.app.id, release.payload.app.version
+    );
+    println!("Release digest: {}", release.release_hash);
+    Ok(())
+}
+
+fn validate_project_config(config: &ProjectConfig) -> Result<()> {
+    if config.format != "mycelium.project.v0" {
+        bail!("unsupported project config format");
+    }
+    if config.abi != HOST_ABI {
+        bail!("unsupported ABI `{}`", config.abi);
+    }
+    if config.target != "wasm32-unknown-unknown" {
+        bail!("initial target is wasm32-unknown-unknown");
+    }
+    project_path(Path::new("."), Path::new(&config.artifact))?;
+    let placeholder = ReleasePayload {
+        format: RELEASE_FORMAT.into(),
+        app: config.app.clone(),
+        abi: config.abi.clone(),
+        target: config.target.clone(),
+        artifact: ArtifactDescriptor {
+            path: "app.wasm".into(),
+            media_type: "application/wasm".into(),
+            size: 8,
+            sha256: "0".repeat(64),
+        },
+        capabilities: config.capabilities.clone(),
+    };
+    placeholder.validate()?;
+    Ok(())
+}
+
+fn validate_guest_module(bytes: &[u8]) -> Result<()> {
+    if bytes.len() < 8 || bytes.len() > 128 * 1024 * 1024 {
+        bail!("guest Wasm must be between 8 bytes and 128 MiB");
+    }
+    Validator::new()
+        .validate_all(bytes)
+        .context("invalid WebAssembly module")?;
+    let mut has_memory = false;
+    let mut has_start = false;
+    for payload in WasmParser::new(0).parse_all(bytes) {
+        match payload? {
+            Payload::ImportSection(section) => {
+                for import in section {
+                    let import = import?;
+                    if import.module != mycelium_core::HOST_IMPORT_MODULE
+                        || !matches!(import.ty, TypeRef::Func(_))
+                        || !matches!(
+                            import.name,
+                            mycelium_core::IMPORT_LOG
+                                | mycelium_core::IMPORT_UI_SUBMIT
+                                | mycelium_core::IMPORT_FRAME_SUBMIT
+                        )
+                    {
+                        bail!("unsupported guest import {}.{}", import.module, import.name);
+                    }
+                }
+            }
+            Payload::ExportSection(section) => {
+                for export in section {
+                    let export = export?;
+                    if export.name == mycelium_core::EXPORT_MEMORY
+                        && export.kind == ExternalKind::Memory
+                    {
+                        has_memory = true;
+                    }
+                    if export.name == mycelium_core::EXPORT_START
+                        && export.kind == ExternalKind::Func
+                    {
+                        has_start = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_memory || !has_start {
+        bail!(
+            "guest must export memory and mycelium_start for ABI {}",
+            HOST_ABI
+        );
+    }
+    Ok(())
+}
+
+fn project_path(root: &Path, relative: &Path) -> Result<PathBuf> {
+    if relative.as_os_str().is_empty() {
+        bail!("project artifact path must not be empty");
+    }
+    if relative.is_absolute() {
+        bail!("project artifact path must be relative");
+    }
+    if relative
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        bail!("project artifact path may not contain dot or parent segments");
+    }
+    Ok(root.join(relative))
+}
+
+fn slugify(value: &str) -> String {
+    let mut output = String::new();
+    for character in value.to_ascii_lowercase().chars() {
+        if character.is_ascii_lowercase() || character.is_ascii_digit() {
+            output.push(character);
+        } else if !output.ends_with('-') {
+            output.push('-');
+        }
+    }
+    output.trim_matches('-').to_owned().if_empty_then("app")
+}
+
+trait EmptyFallback {
+    fn if_empty_then(self, fallback: &str) -> String;
+}
+impl EmptyFallback for String {
+    fn if_empty_then(self, fallback: &str) -> String {
+        if self.is_empty() {
+            fallback.into()
+        } else {
+            self
+        }
+    }
+}
+
+fn secure_create(path: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options
+        .open(path)
+        .with_context(|| format!("creating private key {}", path.display()))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_artifact_paths_must_stay_relative_to_the_project() {
+        let root = Path::new("/work/app");
+        assert_eq!(
+            project_path(root, Path::new("build/game.wasm")).unwrap(),
+            root.join("build/game.wasm")
+        );
+        assert!(project_path(root, Path::new("")).is_err());
+        assert!(project_path(root, Path::new("../outside.wasm")).is_err());
+        assert!(project_path(root, Path::new("/outside.wasm")).is_err());
+    }
+
+    #[test]
+    fn slugify_produces_a_nonempty_ascii_suffix() {
+        assert_eq!(slugify("My Existing App"), "my-existing-app");
+        assert_eq!(slugify("東京"), "app");
+    }
+
+    #[test]
+    fn rejects_non_wasm_artifacts_before_signing() {
+        assert!(validate_guest_module(b"not wasm").is_err());
+    }
+}
