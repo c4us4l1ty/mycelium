@@ -7,6 +7,9 @@ pub const RELEASE_FORMAT: &str = "mycelium.release.v0";
 pub const HOST_ABI: &str = "mycelium.host.v0";
 pub const PUBLISHER_KEY_FORMAT: &str = "mycelium.publisher-key.v0";
 pub const TRUST_PIN_FORMAT: &str = "mycelium.trust-pin.v0";
+pub const KEY_TRANSITION_FORMAT: &str = "mycelium.key-transition.v0";
+pub const MAX_KEY_TRANSITION_SEQUENCE: u64 = 9_007_199_254_740_991;
+const KEY_TRANSITION_DOMAIN: &[u8] = b"mycelium.key-transition.v0\0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +87,25 @@ pub struct PublisherTrustPin {
     pub key_id: String,
 }
 
+/// A publisher-authorized transition from one signing key to its successor.
+/// `sequence` must be checked against monotonic state stored by the verifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyTransitionPayload {
+    pub format: String,
+    pub app_id: String,
+    pub sequence: u64,
+    pub previous_key_id: String,
+    pub next_key_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedKeyTransition {
+    pub payload: KeyTransitionPayload,
+    pub signature: SignatureBlock,
+}
+
 #[derive(Debug, Error)]
 pub enum ReleaseError {
     #[error("invalid release: {0}")]
@@ -108,6 +130,14 @@ pub enum ReleaseError {
     ArtifactSizeMismatch,
     #[error("artifact SHA-256 does not match the signed release")]
     ArtifactDigestMismatch,
+    #[error("invalid publisher key transition: {0}")]
+    InvalidKeyTransition(String),
+    #[error("key transition app ID does not match the expected app ID")]
+    KeyTransitionAppMismatch,
+    #[error("key transition does not advance the expected sequence")]
+    KeyTransitionSequenceMismatch,
+    #[error("key transition does not match the expected previous or next key")]
+    KeyTransitionKeyMismatch,
 }
 
 impl ReleasePayload {
@@ -283,6 +313,101 @@ pub fn verify_release(
     trusted_key
         .to_verifying_key()?
         .verify(&canonical, &signature)
+        .map_err(|_| ReleaseError::InvalidSignature)
+}
+
+/// Sign a sequence-numbered publisher key rotation with the currently trusted key.
+/// Sequence 1 is the first rotation; verifiers must track the next expected value
+/// in protected monotonic state and must not accept a caller-selected sequence.
+pub fn sign_key_transition(
+    app_id: &str,
+    sequence: u64,
+    previous_key: &SigningKey,
+    next_key: &PublisherPublicKey,
+) -> Result<SignedKeyTransition, ReleaseError> {
+    validate_app_id(app_id)?;
+    if sequence == 0 || sequence > MAX_KEY_TRANSITION_SEQUENCE {
+        return Err(ReleaseError::InvalidKeyTransition(
+            "sequence must be between 1 and the maximum interoperable JSON integer".into(),
+        ));
+    }
+    let previous_public = PublisherPublicKey::from_verifying_key(&previous_key.verifying_key());
+    next_key.to_verifying_key()?;
+    if previous_public.key_id == next_key.key_id {
+        return Err(ReleaseError::InvalidKeyTransition(
+            "new publisher key must differ from the current key".into(),
+        ));
+    }
+    let payload = KeyTransitionPayload {
+        format: KEY_TRANSITION_FORMAT.into(),
+        app_id: app_id.into(),
+        sequence,
+        previous_key_id: previous_public.key_id.clone(),
+        next_key_id: next_key.key_id.clone(),
+    };
+    let canonical =
+        serde_jcs::to_vec(&payload).map_err(|error| ReleaseError::Canonical(error.to_string()))?;
+    let mut signing_bytes = KEY_TRANSITION_DOMAIN.to_vec();
+    signing_bytes.extend_from_slice(&canonical);
+    let signature = previous_key.sign(&signing_bytes);
+    Ok(SignedKeyTransition {
+        payload,
+        signature: SignatureBlock {
+            algorithm: "Ed25519".into(),
+            key_id: previous_public.key_id,
+            value: hex::encode(signature.to_bytes()),
+        },
+    })
+}
+
+/// Verify a key transition against the app, current key, candidate successor,
+/// and exact next sequence held by the verifier's independent trust state.
+pub fn verify_key_transition(
+    transition: &SignedKeyTransition,
+    app_id: &str,
+    expected_sequence: u64,
+    previous_key: &PublisherPublicKey,
+    next_key: &PublisherPublicKey,
+) -> Result<(), ReleaseError> {
+    validate_app_id(&transition.payload.app_id)?;
+    if transition.payload.format != KEY_TRANSITION_FORMAT {
+        return Err(ReleaseError::InvalidKeyTransition(
+            "unsupported transition format".into(),
+        ));
+    }
+    if transition.payload.app_id != app_id {
+        return Err(ReleaseError::KeyTransitionAppMismatch);
+    }
+    if expected_sequence == 0
+        || expected_sequence > MAX_KEY_TRANSITION_SEQUENCE
+        || transition.payload.sequence != expected_sequence
+    {
+        return Err(ReleaseError::KeyTransitionSequenceMismatch);
+    }
+    previous_key.to_verifying_key()?;
+    next_key.to_verifying_key()?;
+    if transition.payload.previous_key_id != previous_key.key_id
+        || transition.signature.key_id != previous_key.key_id
+        || transition.payload.next_key_id != next_key.key_id
+        || previous_key.key_id == next_key.key_id
+    {
+        return Err(ReleaseError::KeyTransitionKeyMismatch);
+    }
+    if transition.signature.algorithm != "Ed25519"
+        || !is_lowercase_hex(&transition.signature.value, 128)
+    {
+        return Err(ReleaseError::InvalidSignature);
+    }
+    let canonical = serde_jcs::to_vec(&transition.payload)
+        .map_err(|error| ReleaseError::Canonical(error.to_string()))?;
+    let mut signing_bytes = KEY_TRANSITION_DOMAIN.to_vec();
+    signing_bytes.extend_from_slice(&canonical);
+    let signature_bytes: [u8; 64] = hex::decode(&transition.signature.value)?
+        .try_into()
+        .map_err(|_| ReleaseError::InvalidSignature)?;
+    previous_key
+        .to_verifying_key()?
+        .verify(&signing_bytes, &Signature::from_bytes(&signature_bytes))
         .map_err(|_| ReleaseError::InvalidSignature)
 }
 
@@ -563,6 +688,44 @@ mod tests {
             verify_pinned_release(&release, &malformed_pin, &publisher),
             Err(ReleaseError::InvalidTrustPin)
         ));
+    }
+
+    #[test]
+    fn key_transition_is_bound_to_app_keys_and_monotonic_sequence() {
+        let current_signing = SigningKey::from_bytes(&[41u8; 32]);
+        let next_signing = SigningKey::from_bytes(&[42u8; 32]);
+        let other_signing = SigningKey::from_bytes(&[43u8; 32]);
+        let current = PublisherPublicKey::from_verifying_key(&current_signing.verifying_key());
+        let next = PublisherPublicKey::from_verifying_key(&next_signing.verifying_key());
+        let other = PublisherPublicKey::from_verifying_key(&other_signing.verifying_key());
+
+        let transition =
+            sign_key_transition("studio.delivery-client", 1, &current_signing, &next).unwrap();
+        verify_key_transition(&transition, "studio.delivery-client", 1, &current, &next).unwrap();
+        assert!(matches!(
+            verify_key_transition(&transition, "studio.other-app", 1, &current, &next),
+            Err(ReleaseError::KeyTransitionAppMismatch)
+        ));
+        assert!(matches!(
+            verify_key_transition(&transition, "studio.delivery-client", 2, &current, &next),
+            Err(ReleaseError::KeyTransitionSequenceMismatch)
+        ));
+        assert!(matches!(
+            verify_key_transition(&transition, "studio.delivery-client", 1, &other, &next),
+            Err(ReleaseError::KeyTransitionKeyMismatch)
+        ));
+        assert!(matches!(
+            verify_key_transition(&transition, "studio.delivery-client", 1, &current, &other),
+            Err(ReleaseError::KeyTransitionKeyMismatch)
+        ));
+
+        let mut tampered = transition.clone();
+        tampered.signature.value = hex::encode([0u8; 64]);
+        assert!(matches!(
+            verify_key_transition(&tampered, "studio.delivery-client", 1, &current, &next),
+            Err(ReleaseError::InvalidSignature)
+        ));
+        assert!(sign_key_transition("studio.delivery-client", 0, &current_signing, &next).is_err());
     }
 
     #[test]

@@ -2,9 +2,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use mycelium_core::{
-    artifact_sha256, sign_release, verify_artifact, verify_pinned_release, verify_release,
-    AppIdentity, ArtifactDescriptor, CapabilityRequest, PublisherPublicKey, PublisherTrustPin,
-    ReleasePayload, HOST_ABI, RELEASE_FORMAT, TRUST_PIN_FORMAT,
+    artifact_sha256, sign_key_transition, sign_release, verify_artifact, verify_key_transition,
+    verify_pinned_release, verify_release, AppIdentity, ArtifactDescriptor, CapabilityRequest,
+    PublisherPublicKey, PublisherTrustPin, ReleasePayload, SignedKeyTransition, HOST_ABI,
+    RELEASE_FORMAT, TRUST_PIN_FORMAT,
 };
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,7 @@ const MAX_PROJECT_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_RELEASE_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 const MAX_PUBLISHER_KEY_RECORD_BYTES: usize = 16 * 1024;
 const MAX_TRUST_PIN_BYTES: usize = 16 * 1024;
+const MAX_KEY_TRANSITION_BYTES: usize = 64 * 1024;
 const MAX_PRIVATE_KEY_BYTES: usize = 32;
 const MAX_WASM_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
 
@@ -50,6 +52,10 @@ enum Commands {
     Pin(PinArgs),
     /// Print a publisher-key fingerprint for comparison through an independent channel.
     Fingerprint(FingerprintArgs),
+    /// Sign a successor-key authorization with the current publisher key.
+    Transition(TransitionArgs),
+    /// Verify a transition against explicit current trust state and candidate keys.
+    VerifyTransition(VerifyTransitionArgs),
 }
 
 #[derive(Debug, Args)]
@@ -110,6 +116,35 @@ struct FingerprintArgs {
     key: PathBuf,
 }
 
+#[derive(Debug, Args)]
+struct TransitionArgs {
+    #[arg(long)]
+    app_id: String,
+    #[arg(long)]
+    sequence: u64,
+    #[arg(long)]
+    from_key: PathBuf,
+    #[arg(long)]
+    to_key: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct VerifyTransitionArgs {
+    #[arg(long)]
+    transition: PathBuf,
+    #[arg(long)]
+    app_id: String,
+    /// The next sequence value held by the verifier's independent trust state.
+    #[arg(long)]
+    expected_sequence: u64,
+    #[arg(long)]
+    previous_key: PathBuf,
+    #[arg(long)]
+    next_key: PathBuf,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectConfig {
@@ -138,6 +173,8 @@ fn main() -> Result<()> {
         Commands::Verify(args) => verify(args),
         Commands::Pin(args) => pin(args),
         Commands::Fingerprint(args) => fingerprint(args),
+        Commands::Transition(args) => transition(args),
+        Commands::VerifyTransition(args) => verify_transition(args),
     }
 }
 
@@ -348,10 +385,59 @@ fn fingerprint(args: FingerprintArgs) -> Result<()> {
 }
 
 fn publisher_key_fingerprint(path: &Path) -> Result<String> {
+    Ok(read_publisher_key(path)?.key_id)
+}
+
+fn read_publisher_key(path: &Path) -> Result<PublisherPublicKey> {
     let bytes = read_bounded(path, MAX_PUBLISHER_KEY_RECORD_BYTES)?;
     let public_key: PublisherPublicKey = serde_json::from_slice(&bytes)?;
     public_key.to_verifying_key()?;
-    Ok(public_key.key_id)
+    Ok(public_key)
+}
+
+fn transition(args: TransitionArgs) -> Result<()> {
+    let previous_key = read_signing_key(&args.from_key)?;
+    let next_key = read_publisher_key(&args.to_key)?;
+    let transition = sign_key_transition(&args.app_id, args.sequence, &previous_key, &next_key)?;
+    if let Some(parent) = args
+        .out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut bytes = serde_json::to_vec_pretty(&transition)?;
+    bytes.push(b'\n');
+    write_new_file(&args.out, &bytes, 0o644).context("writing signed key transition")?;
+    println!(
+        "Created transition {} -> {} for {} at sequence {}",
+        transition.payload.previous_key_id,
+        transition.payload.next_key_id,
+        transition.payload.app_id,
+        transition.payload.sequence
+    );
+    println!("The verifier must still compare this sequence with protected local trust state.");
+    Ok(())
+}
+
+fn verify_transition(args: VerifyTransitionArgs) -> Result<()> {
+    let bytes = read_bounded(&args.transition, MAX_KEY_TRANSITION_BYTES)?;
+    let transition: SignedKeyTransition = serde_json::from_slice(&bytes)?;
+    let previous_key = read_publisher_key(&args.previous_key)?;
+    let next_key = read_publisher_key(&args.next_key)?;
+    verify_key_transition(
+        &transition,
+        &args.app_id,
+        args.expected_sequence,
+        &previous_key,
+        &next_key,
+    )?;
+    println!(
+        "Verified transition for {} to key {} at sequence {}",
+        transition.payload.app_id, transition.payload.next_key_id, transition.payload.sequence
+    );
+    println!("Persist the new key and sequence atomically in protected trust state; this command does not update pins.");
+    Ok(())
 }
 
 fn create_trust_pin(
@@ -984,6 +1070,63 @@ mod tests {
         tampered.key_id = "0".repeat(64);
         fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
         assert!(publisher_key_fingerprint(&path).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn transition_commands_sign_and_check_exact_trust_state() {
+        let dir = test_temp_dir("key-transition");
+        fs::create_dir_all(&dir).unwrap();
+        let previous_signing = SigningKey::from_bytes(&[51u8; 32]);
+        let next_signing = SigningKey::from_bytes(&[52u8; 32]);
+        let previous_private_path = dir.join("previous.key");
+        write_new_file(&previous_private_path, &previous_signing.to_bytes(), 0o600).unwrap();
+
+        let previous_public_path = dir.join("previous.public.json");
+        let previous_public =
+            PublisherPublicKey::from_verifying_key(&previous_signing.verifying_key());
+        fs::write(
+            &previous_public_path,
+            serde_json::to_vec(&previous_public).unwrap(),
+        )
+        .unwrap();
+        let next_public_path = dir.join("next.public.json");
+        let next_public = PublisherPublicKey::from_verifying_key(&next_signing.verifying_key());
+        fs::write(&next_public_path, serde_json::to_vec(&next_public).unwrap()).unwrap();
+        let transition_path = dir.join("rotation.json");
+
+        transition(TransitionArgs {
+            app_id: "publisher.test".into(),
+            sequence: 1,
+            from_key: previous_private_path,
+            to_key: next_public_path.clone(),
+            out: transition_path.clone(),
+        })
+        .unwrap();
+        verify_transition(VerifyTransitionArgs {
+            transition: transition_path.clone(),
+            app_id: "publisher.test".into(),
+            expected_sequence: 1,
+            previous_key: previous_public_path.clone(),
+            next_key: next_public_path.clone(),
+        })
+        .unwrap();
+        assert!(verify_transition(VerifyTransitionArgs {
+            transition: transition_path.clone(),
+            app_id: "publisher.test".into(),
+            expected_sequence: 2,
+            previous_key: previous_public_path,
+            next_key: next_public_path,
+        })
+        .is_err());
+        assert!(transition(TransitionArgs {
+            app_id: "publisher.test".into(),
+            sequence: 1,
+            from_key: dir.join("previous.key"),
+            to_key: dir.join("next.public.json"),
+            out: transition_path,
+        })
+        .is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
