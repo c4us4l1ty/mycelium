@@ -1,0 +1,62 @@
+# Mycelium Core Wasm ABI v0 (proposal)
+
+> Status: initial implementation target, not a claim of compatibility with existing apps or a production security boundary. Version it before external adoption.
+
+This ABI connects a compiler-produced WebAssembly core module to a Mycelium host. It does not prescribe the app's source language or generate the app. A developer integrates an SDK/adapter into their existing project and configures Mycelium to run that project's compiler.
+
+## Target and module shape
+
+- Initial target: `wasm32-unknown-unknown`, core WebAssembly module.
+- Module exports `memory` and `mycelium_start() -> i32`.
+- Optional exports: `mycelium_event(ptr: i32, len: i32)`, `mycelium_alloc(len: i32) -> i32`, `mycelium_dealloc(ptr: i32, len: i32)`, and `mycelium_stop()`.
+- Guest pointers are 32-bit byte offsets into the exported linear memory. The host validates every range, length, and multiplication before reading or writing.
+- The module may import only named Mycelium host functions for this ABI version. Ambient filesystem, sockets, clocks, environment variables, and arbitrary system calls are not supplied by this initial interface.
+
+## Host imports
+
+Import module name: `mycelium_host_v0`.
+
+| Import | Signature | Meaning |
+| --- | --- | --- |
+| `log` | `(ptr: i32, len: i32) -> ()` | Send bounded UTF-8 diagnostic text to host logs. No secrets should be logged. |
+| `ui_submit` | `(ptr: i32, len: i32) -> ()` | Submit a bounded UTF-8 JSON view description. The host parses it and renders trusted native/web UI; it never interprets guest text as HTML. |
+| `frame_submit` | `(ptr: i32, width: i32, height: i32, stride: i32) -> ()` | Submit a top-left-origin RGBA8 frame. The host validates dimensions, stride, byte range, and resource budgets before display. |
+
+A host may implement only a subset and must reject modules that import unavailable functions. UI and frame output are alternative presentation modes; a guest must not assume both are available unless the target profile declares them.
+
+## Structured UI JSON
+
+The initial view envelope is:
+
+```json
+{
+  "abi": "mycelium.ui.v0",
+  "title": "App title",
+  "elements": [
+    { "type": "text", "text": "Plain text" },
+    { "type": "button", "id": "submit", "label": "Continue" },
+    { "type": "input", "id": "email", "label": "Email", "value": "" }
+  ]
+}
+```
+
+The host treats all values as data, constructs controls through safe APIs, and keeps publisher identity, capability prompts, and recovery UI outside guest control. The v0 host limits message size, element count, string length, and nesting; unsupported element types fail closed.
+
+## Host-to-guest events
+
+The host serializes a versioned event object to UTF-8 JSON, asks `mycelium_alloc` for guest memory, writes the bounded bytes, calls `mycelium_event(ptr, len)`, then calls `mycelium_dealloc` when exported. Event examples include button activation, text input changes, pointer coordinates, keyboard input, and lifecycle notifications. Exact event schemas and normalization rules must be fixed in conformance tests before ABI v0 is declared stable.
+
+## Framebuffer rules
+
+- Pixel format: RGBA8, top-left origin, rows in increasing y order.
+- `stride >= width * 4`; `stride * height` must fit the guest memory range and host budget.
+- Initial host policy should cap dimensions and total pixels; actual limits are host/device-specific and must be reported.
+- Frame submission is a presentation capability, not permission to access the GPU, native window, or display device directly.
+
+## Capabilities and network
+
+A release may declare capabilities, but declaration is only a request. The host must deny unsupported or ungranted requests. This ABI proposal does not yet define a network import, persistent storage import, device/sensor access, or payment API. In particular, a food-delivery app's HTTPS backend requires a separately reviewed, scoped network capability; it must not inherit ambient browser or native networking by accident.
+
+## Resource and failure behavior
+
+Hosts must impose limits on module size, memory, UI/frame sizes, event rates, execution fuel/time, and logs. Invalid pointers, malformed JSON, unsupported imports, or exhausted limits should produce a guest failure state without corrupting the host. Fuel alone is not a wall-clock deadline. These are design requirements; they become security claims only after the implementation and tests establish their actual behavior.

@@ -1,0 +1,464 @@
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+pub const RELEASE_FORMAT: &str = "mycelium.release.v0";
+pub const HOST_ABI: &str = "mycelium.host.v0";
+pub const PUBLISHER_KEY_FORMAT: &str = "mycelium.publisher-key.v0";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppIdentity {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactDescriptor {
+    /// Relative path within the publisher's release directory.
+    pub path: String,
+    pub media_type: String,
+    pub size: u64,
+    /// Lowercase hexadecimal SHA-256 digest.
+    pub sha256: String,
+}
+
+/// Requested permissions, not proof that any host implements or grants them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CapabilityRequest {
+    NetworkEgress { origins: Vec<String> },
+    LocalStorage { quota_bytes: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleasePayload {
+    pub format: String,
+    pub app: AppIdentity,
+    pub abi: String,
+    pub target: String,
+    pub artifact: ArtifactDescriptor,
+    pub capabilities: Vec<CapabilityRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignatureBlock {
+    pub algorithm: String,
+    pub key_id: String,
+    /// Ed25519 signature as lowercase hexadecimal.
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedRelease {
+    pub payload: ReleasePayload,
+    /// SHA-256 of the RFC 8785 canonical payload bytes.
+    pub release_hash: String,
+    pub signature: SignatureBlock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublisherPublicKey {
+    pub format: String,
+    pub key_id: String,
+    pub algorithm: String,
+    /// Raw 32-byte Ed25519 public key as lowercase hexadecimal.
+    pub public_key: String,
+}
+
+#[derive(Debug, Error)]
+pub enum ReleaseError {
+    #[error("invalid release: {0}")]
+    Invalid(String),
+    #[error("canonical JSON error: {0}")]
+    Canonical(String),
+    #[error("invalid hexadecimal value: {0}")]
+    Hex(#[from] hex::FromHexError),
+    #[error("invalid Ed25519 public key")]
+    InvalidPublicKey,
+    #[error("publisher key ID does not match the trusted key")]
+    KeyIdMismatch,
+    #[error("release hash does not match the canonical payload")]
+    ReleaseHashMismatch,
+    #[error("signature is not valid for this payload")]
+    InvalidSignature,
+    #[error("artifact size does not match the signed release")]
+    ArtifactSizeMismatch,
+    #[error("artifact SHA-256 does not match the signed release")]
+    ArtifactDigestMismatch,
+}
+
+impl ReleasePayload {
+    pub fn validate(&self) -> Result<(), ReleaseError> {
+        if self.format != RELEASE_FORMAT {
+            return Err(ReleaseError::Invalid("unsupported release format".into()));
+        }
+        if self.abi != HOST_ABI {
+            return Err(ReleaseError::Invalid("unsupported host ABI".into()));
+        }
+        if self.target != "wasm32-unknown-unknown" {
+            return Err(ReleaseError::Invalid(
+                "unsupported initial Wasm target".into(),
+            ));
+        }
+        validate_app_id(&self.app.id)?;
+        if self.app.name.trim().is_empty() || self.app.name.len() > 120 {
+            return Err(ReleaseError::Invalid(
+                "app name must be 1–120 UTF-8 bytes".into(),
+            ));
+        }
+        if self.app.version.trim().is_empty() || self.app.version.len() > 64 {
+            return Err(ReleaseError::Invalid(
+                "app version must be 1–64 UTF-8 bytes".into(),
+            ));
+        }
+        validate_relative_artifact_path(&self.artifact.path)?;
+        if self.artifact.media_type != "application/wasm" {
+            return Err(ReleaseError::Invalid(
+                "initial release target must be application/wasm".into(),
+            ));
+        }
+        if self.artifact.size == 0 || self.artifact.size > 128 * 1024 * 1024 {
+            return Err(ReleaseError::Invalid(
+                "artifact size is outside the 1–134217728 byte limit".into(),
+            ));
+        }
+        if self.artifact.sha256.len() != 64
+            || !self
+                .artifact
+                .sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(ReleaseError::Invalid(
+                "artifact SHA-256 must be 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+        for capability in &self.capabilities {
+            match capability {
+                CapabilityRequest::NetworkEgress { origins } => {
+                    if origins.is_empty() || origins.len() > 64 {
+                        return Err(ReleaseError::Invalid(
+                            "network egress must list 1–64 exact origins".into(),
+                        ));
+                    }
+                    if origins
+                        .iter()
+                        .any(|origin| !is_canonical_https_origin(origin))
+                    {
+                        return Err(ReleaseError::Invalid(
+                            "network egress entries must be exact HTTPS origins".into(),
+                        ));
+                    }
+                }
+                CapabilityRequest::LocalStorage { quota_bytes } => {
+                    if *quota_bytes == 0 || *quota_bytes > 1024 * 1024 * 1024 {
+                        return Err(ReleaseError::Invalid(
+                            "local storage quota must be 1–1073741824 bytes".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PublisherPublicKey {
+    pub fn from_verifying_key(key: &VerifyingKey) -> Self {
+        let bytes = key.to_bytes();
+        Self {
+            format: PUBLISHER_KEY_FORMAT.into(),
+            key_id: key_id(&bytes),
+            algorithm: "Ed25519".into(),
+            public_key: hex::encode(bytes),
+        }
+    }
+
+    pub fn to_verifying_key(&self) -> Result<VerifyingKey, ReleaseError> {
+        if self.format != PUBLISHER_KEY_FORMAT || self.algorithm != "Ed25519" {
+            return Err(ReleaseError::Invalid(
+                "unsupported publisher key format or algorithm".into(),
+            ));
+        }
+        let raw: [u8; 32] = hex::decode(&self.public_key)?
+            .try_into()
+            .map_err(|_| ReleaseError::InvalidPublicKey)?;
+        let key = VerifyingKey::from_bytes(&raw).map_err(|_| ReleaseError::InvalidPublicKey)?;
+        if key_id(&raw) != self.key_id {
+            return Err(ReleaseError::KeyIdMismatch);
+        }
+        Ok(key)
+    }
+}
+
+pub fn artifact_sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+pub fn release_digest(payload: &ReleasePayload) -> Result<Vec<u8>, ReleaseError> {
+    payload.validate()?;
+    let canonical =
+        serde_jcs::to_vec(payload).map_err(|error| ReleaseError::Canonical(error.to_string()))?;
+    Ok(Sha256::digest(canonical).to_vec())
+}
+
+pub fn sign_release(
+    payload: ReleasePayload,
+    key: &SigningKey,
+) -> Result<(SignedRelease, PublisherPublicKey), ReleaseError> {
+    payload.validate()?;
+    let canonical =
+        serde_jcs::to_vec(&payload).map_err(|error| ReleaseError::Canonical(error.to_string()))?;
+    let digest = Sha256::digest(&canonical);
+    let signature = key.sign(&canonical);
+    let publisher = PublisherPublicKey::from_verifying_key(&key.verifying_key());
+    let release = SignedRelease {
+        payload,
+        release_hash: hex::encode(digest),
+        signature: SignatureBlock {
+            algorithm: "Ed25519".into(),
+            key_id: publisher.key_id.clone(),
+            value: hex::encode(signature.to_bytes()),
+        },
+    };
+    Ok((release, publisher))
+}
+
+pub fn verify_release(
+    release: &SignedRelease,
+    trusted_key: &PublisherPublicKey,
+) -> Result<(), ReleaseError> {
+    release.payload.validate()?;
+    if release.signature.algorithm != "Ed25519" || release.signature.key_id != trusted_key.key_id {
+        return Err(ReleaseError::KeyIdMismatch);
+    }
+    let canonical = serde_jcs::to_vec(&release.payload)
+        .map_err(|error| ReleaseError::Canonical(error.to_string()))?;
+    let actual_hash = hex::encode(Sha256::digest(&canonical));
+    if actual_hash != release.release_hash {
+        return Err(ReleaseError::ReleaseHashMismatch);
+    }
+    let signature_bytes: [u8; 64] = hex::decode(&release.signature.value)?
+        .try_into()
+        .map_err(|_| ReleaseError::InvalidSignature)?;
+    let signature = Signature::from_bytes(&signature_bytes);
+    trusted_key
+        .to_verifying_key()?
+        .verify(&canonical, &signature)
+        .map_err(|_| ReleaseError::InvalidSignature)
+}
+
+/// Verify the bytes referenced by an already parsed release descriptor.
+/// Call [`verify_release`] with an independently trusted publisher key as well;
+/// this function only checks the artifact commitment and does not authenticate it.
+pub fn verify_artifact(release: &SignedRelease, artifact: &[u8]) -> Result<(), ReleaseError> {
+    release.payload.validate()?;
+    if artifact.len() as u64 != release.payload.artifact.size {
+        return Err(ReleaseError::ArtifactSizeMismatch);
+    }
+    if artifact_sha256(artifact) != release.payload.artifact.sha256 {
+        return Err(ReleaseError::ArtifactDigestMismatch);
+    }
+    Ok(())
+}
+
+/// Verify the publisher signature and the exact artifact bytes as one operation.
+pub fn verify_release_artifact(
+    release: &SignedRelease,
+    trusted_key: &PublisherPublicKey,
+    artifact: &[u8],
+) -> Result<(), ReleaseError> {
+    verify_release(release, trusted_key)?;
+    verify_artifact(release, artifact)
+}
+
+fn key_id(raw_public_key: &[u8; 32]) -> String {
+    hex::encode(Sha256::digest(raw_public_key))
+}
+
+fn validate_app_id(id: &str) -> Result<(), ReleaseError> {
+    if id.len() < 3 || id.len() > 128 || !id.contains('.') {
+        return Err(ReleaseError::Invalid(
+            "app ID must be publisher-qualified and 3–128 bytes".into(),
+        ));
+    }
+    let valid = id.split('.').all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            && part.as_bytes()[0].is_ascii_lowercase()
+    });
+    if !valid {
+        return Err(ReleaseError::Invalid(
+            "app ID segments must use lowercase ASCII letters, digits, or hyphens".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_relative_artifact_path(path: &str) -> Result<(), ReleaseError> {
+    if path.is_empty()
+        || path.len() > 240
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains(':')
+        || !path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte))
+    {
+        return Err(ReleaseError::Invalid(
+            "artifact path must be a short relative URL path using ASCII characters".into(),
+        ));
+    }
+    if path
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(ReleaseError::Invalid(
+            "artifact path contains an empty, dot, or parent segment".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_canonical_https_origin(origin: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.origin().ascii_serialization() == origin
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload() -> ReleasePayload {
+        ReleasePayload {
+            format: RELEASE_FORMAT.into(),
+            app: AppIdentity {
+                id: "studio.delivery-client".into(),
+                name: "Delivery Client".into(),
+                version: "0.1.0".into(),
+            },
+            abi: HOST_ABI.into(),
+            target: "wasm32-unknown-unknown".into(),
+            artifact: ArtifactDescriptor {
+                path: "app.wasm".into(),
+                media_type: "application/wasm".into(),
+                size: 8,
+                sha256: "a".repeat(64),
+            },
+            capabilities: vec![],
+        }
+    }
+
+    #[test]
+    fn signs_and_verifies_a_release_using_canonical_payload_bytes() {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let (release, public_key) = sign_release(payload(), &key).unwrap();
+        verify_release(&release, &public_key).unwrap();
+    }
+
+    #[test]
+    fn rejects_payload_tampering() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let (mut release, public_key) = sign_release(payload(), &key).unwrap();
+        release.payload.app.name.push_str(" clone");
+        assert!(matches!(
+            verify_release(&release, &public_key),
+            Err(ReleaseError::ReleaseHashMismatch)
+        ));
+    }
+
+    #[test]
+    fn rejects_parent_paths_and_non_https_capabilities() {
+        let mut invalid = payload();
+        invalid.artifact.path = "../outside.wasm".into();
+        assert!(invalid.validate().is_err());
+        let mut invalid = payload();
+        invalid.capabilities.push(CapabilityRequest::NetworkEgress {
+            origins: vec!["http://api.example".into()],
+        });
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_a_release_signed_by_a_different_publisher_key() {
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let other_key = SigningKey::from_bytes(&[8u8; 32]);
+        let (release, _) = sign_release(payload(), &signing_key).unwrap();
+        let wrong_publisher = PublisherPublicKey::from_verifying_key(&other_key.verifying_key());
+        assert!(matches!(
+            verify_release(&release, &wrong_publisher),
+            Err(ReleaseError::KeyIdMismatch)
+        ));
+    }
+
+    #[test]
+    fn rejects_a_corrupted_signature() {
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let (mut release, publisher) = sign_release(payload(), &signing_key).unwrap();
+        release.signature.value = hex::encode([0u8; 64]);
+        assert!(matches!(
+            verify_release(&release, &publisher),
+            Err(ReleaseError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn canonical_digest_is_independent_of_json_object_key_order() {
+        let first = serde_json::from_str::<ReleasePayload>(r#"{
+            "format":"mycelium.release.v0",
+            "app":{"id":"studio.delivery-client","name":"Delivery Client","version":"0.1.0"},
+            "abi":"mycelium.host.v0","target":"wasm32-unknown-unknown",
+            "artifact":{"path":"app.wasm","media_type":"application/wasm","size":8,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            "capabilities":[]
+        }"#).unwrap();
+        let reordered = serde_json::from_str::<ReleasePayload>(r#"{
+            "capabilities":[],
+            "artifact":{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":8,"media_type":"application/wasm","path":"app.wasm"},
+            "target":"wasm32-unknown-unknown","abi":"mycelium.host.v0",
+            "app":{"version":"0.1.0","name":"Delivery Client","id":"studio.delivery-client"},
+            "format":"mycelium.release.v0"
+        }"#).unwrap();
+        assert_eq!(
+            release_digest(&first).unwrap(),
+            release_digest(&reordered).unwrap()
+        );
+    }
+
+    #[test]
+    fn verifies_artifact_size_and_digest_after_signature() {
+        let bytes = b"test wasm";
+        let mut payload = payload();
+        payload.artifact.size = bytes.len() as u64;
+        payload.artifact.sha256 = artifact_sha256(bytes);
+        let key = SigningKey::from_bytes(&[11u8; 32]);
+        let (release, public_key) = sign_release(payload, &key).unwrap();
+        verify_release_artifact(&release, &public_key, bytes).unwrap();
+
+        assert!(matches!(
+            verify_artifact(&release, b"wrong size"),
+            Err(ReleaseError::ArtifactSizeMismatch)
+        ));
+        assert!(matches!(
+            verify_artifact(&release, b"test WASM"),
+            Err(ReleaseError::ArtifactDigestMismatch)
+        ));
+    }
+}

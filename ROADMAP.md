@@ -241,4 +241,4 @@ Choose experiments by leverage: does combining existing hardware with Mycelium c
 
 ## Current repository status
 
-At the time this roadmap is written, the Mycelium checkout contains concept documents, not an implementation. Rust tooling is unavailable in the current sandbox, so GitHub Actions will be used as the build/test compiler unless the environment changes. This roadmap does not imply that any milestone has been completed.
+The current checkout now includes an initial, unverified Rust workspace: release metadata and signing/verification, a CLI for existing-project setup/build/verification, guest-side ABI declarations, and first-pass protocol proposals. The host/runtime, discovery and transport, trust-anchor lifecycle, and production security work are not implemented. Rust tooling is unavailable in this sandbox, so GitHub Actions is configured for formatting, build/test, lint, and the Rust SDK Wasm target; no milestone should be treated as complete until those checks pass.
