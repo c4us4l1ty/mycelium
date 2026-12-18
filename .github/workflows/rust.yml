@@ -33,3 +33,15 @@ jobs:
           for schema in docs/protocol/schema/*.schema.json; do
             npm exec --yes --package=ajv-cli@5.0.0 -- ajv compile --spec=draft2020 -s "$schema"
           done
+
+  msrv:
+    name: Minimum supported Rust (1.82)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.82.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - run: cargo build -p mycelium-sdk --target wasm32-unknown-unknown
