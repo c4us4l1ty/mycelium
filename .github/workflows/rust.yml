@@ -24,3 +24,7 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build -p mycelium-sdk --target wasm32-unknown-unknown
       - run: cargo clippy --workspace --all-targets
+      - name: Check C and C++ guest header syntax
+        run: |
+          printf '#include "sdk/c/include/mycelium/host.h"\nint main(void) { return 0; }\n' | cc -x c -fsyntax-only -
+          printf '#include "sdk/c/include/mycelium/host.h"\nint main() { return 0; }\n' | c++ -x c++ -fsyntax-only -

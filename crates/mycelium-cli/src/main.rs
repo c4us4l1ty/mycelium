@@ -284,6 +284,7 @@ fn validate_project_config(config: &ProjectConfig) -> Result<()> {
         bail!("initial target is wasm32-unknown-unknown");
     }
     project_path(Path::new("."), Path::new(&config.artifact))?;
+    project_path(Path::new("."), Path::new(&config.publisher_key))?;
     let placeholder = ReleasePayload {
         format: RELEASE_FORMAT.into(),
         app: config.app.clone(),
@@ -555,6 +556,26 @@ fn secure_create(path: &Path) -> Result<fs::File> {
 mod tests {
     use super::*;
 
+    fn valid_project_config() -> ProjectConfig {
+        ProjectConfig {
+            format: "mycelium.project.v0".into(),
+            app: AppIdentity {
+                id: "publisher.test".into(),
+                name: "Test App".into(),
+                version: "0.1.0".into(),
+            },
+            abi: HOST_ABI.into(),
+            target: "wasm32-unknown-unknown".into(),
+            build: BuildSpec {
+                command: None,
+                args: vec![],
+            },
+            artifact: "build/app.wasm".into(),
+            publisher_key: ".mycelium/publisher.key".into(),
+            capabilities: vec![],
+        }
+    }
+
     #[test]
     fn bounded_reader_rejects_oversized_files() {
         let unique = std::time::SystemTime::now()
@@ -581,6 +602,16 @@ mod tests {
         assert!(project_path(root, Path::new("")).is_err());
         assert!(project_path(root, Path::new("../outside.wasm")).is_err());
         assert!(project_path(root, Path::new("/outside.wasm")).is_err());
+    }
+
+    #[test]
+    fn project_key_path_cannot_escape_the_project() {
+        let mut config = valid_project_config();
+        assert!(validate_project_config(&config).is_ok());
+        config.publisher_key = "../../outside.key".into();
+        assert!(validate_project_config(&config).is_err());
+        config.publisher_key = "/absolute/private.key".into();
+        assert!(validate_project_config(&config).is_err());
     }
 
     #[test]
