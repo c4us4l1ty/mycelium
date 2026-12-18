@@ -99,3 +99,23 @@ You wanted to eliminate the necessity of the conventional app-store model altoge
 ***Mycelium: An attempt to redefine the ontology of software applications: what an application is, how it maintains its identity, how it manifests across different implementations, and how it exists independently of the platforms that execute and distribute it.***
 
 ***One more important thing: Don’t just limit to “launcher” or “browser”, i need more creative things.. Like there was a project https\://github.com/ading2210/linuxpdf \-  Linux running from a PDF… I need software running from a PDF as well.***
+
+# **The north star: software identity beyond its package**
+
+Mycelium is not merely another app store, launcher, browser, or WebAssembly runtime. Those may be useful tools or places where Mycelium applications appear, but none of them is the project’s definition.
+
+The central idea is to separate an application’s identity from any one source repository, binary, package format, operating system, or host environment. An application should be describable through a language-neutral contract: its state transitions, required capabilities, inputs and outputs, and observable behavior. Different runtimes and hosts can then provide different manifestations of that application while preserving its identity and declared behavior.
+
+The launcher is one possible manifestation: it lets someone discover and open an application without installing a separate conventional package for every app. Other manifestations should be explored just as seriously. A webpage, a game, a document, a PDF, or another unexpected host could provide a place to run or interact with software. The goal is not to force every app into one “universal” interface; it is to make software portable enough that new hosts and forms become possible.
+
+## **Principles to use when shaping the project**
+
+- **Identity before packaging:** Treat platform packages and binaries as implementations or delivery forms, not the application’s ultimate identity.
+- **Language-neutral by design:** Define the application contract independently of any one programming language, SDK, or execution format. WebAssembly can be one implementation target, but it is not the whole answer to language independence.
+- **Many manifestations:** Explore hosts beyond launchers and browsers, including deliberately unconventional ones such as PDFs. Each host may have different capabilities and constraints.
+- **Explicit capabilities and trust:** Make it clear what an application can access, what the host provides, and what the user is agreeing to run. Portability should not mean ambient, unrestricted access.
+- **Decentralize where it helps:** Reduce unnecessary dependence on app-store gatekeepers and centralized infrastructure, and reuse established protocols and components where practical instead of building everything from scratch.
+- **Be precise about servers:** Peer-to-peer distribution can reduce central points of failure and hosting costs, but it does not make every application’s need for persistent state, coordination, or availability disappear. Those needs should be explicit, and the design should offer decentralized or user/community-hosted options where feasible.
+- **Prove the contract before the ecosystem:** Start with a small end-to-end example that demonstrates application identity, discovery, execution in a host, and capability boundaries. Avoid committing the project to a full blockchain or a single runtime before the core model is validated.
+
+A useful test for future features is: **does this make it easier for the same application to retain its identity and run in a genuinely different environment, or is it only another way to package and distribute a conventional app?** Both may be useful, but the former is the distinctive Mycelium vision.
