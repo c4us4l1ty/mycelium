@@ -11,7 +11,7 @@ This branch begins the Rust core:
 - `mycelium-sdk` (Rust) and `sdk/c`: initial guest-side declarations for the proposed host ABI.
 - `docs/protocol`: initial release and ABI proposals.
 
-This is **not yet a complete Mycelium runtime or production system**. A native/browser host, ledger adapter, discovery, network capability implementation, publisher-key lifecycle, and integration with existing apps remain to be built. The Rust and C/C++ guest SDKs have not yet been compiled for Wasm in this environment; the C/C++ header has only had a native syntax-only check. No sample app has been created; the existing developer apps are not modified.
+This is **not yet a complete Mycelium runtime or production system**. A native/browser host, ledger adapter, discovery, network capability implementation, publisher-key lifecycle, and integration with existing apps remain to be built. CI has compiled the Rust guest SDK for `wasm32-unknown-unknown`; the C/C++ header has only had a native syntax-only check, so C/C++ Wasm compilation and end-to-end integration remain pending. No sample app has been created; the existing developer apps are not modified.
 
 ## Developer workflow (intended)
 
