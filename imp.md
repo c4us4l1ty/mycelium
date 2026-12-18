@@ -98,7 +98,7 @@ You wanted to eliminate the necessity of the conventional app-store model altoge
 
 ***Mycelium: An attempt to redefine the ontology of software applications: what an application is, how it maintains its identity, how it manifests across different implementations, and how it exists independently of the platforms that execute and distribute it.***
 
-***One more important thing: Don’t just limit to “launcher” or “browser”, i need more creative things.. Like there was a project https\://github.com/ading2210/linuxpdf \-  Linux running from a PDF… I need software running from a PDF as well.***
+***One more important thing: Don’t just limit to “launcher” or “browser”, i need more creative things.. Like there was a project https\://github.com/ading2210/linuxpdf \-  Linux running from a PDF… I need software running from a PDF as well. etc etc....  and this should work with every programming language. THis is for a hackathon. I need viewable results***
 
 # **The north star: software identity beyond its package**
 
@@ -116,6 +116,6 @@ The launcher is one possible manifestation: it lets someone discover and open an
 - **Explicit capabilities and trust:** Make it clear what an application can access, what the host provides, and what the user is agreeing to run. Portability should not mean ambient, unrestricted access.
 - **Decentralize where it helps:** Reduce unnecessary dependence on app-store gatekeepers and centralized infrastructure, and reuse established protocols and components where practical instead of building everything from scratch.
 - **Be precise about servers:** Peer-to-peer distribution can reduce central points of failure and hosting costs, but it does not make every application’s need for persistent state, coordination, or availability disappear. Those needs should be explicit, and the design should offer decentralized or user/community-hosted options where feasible.
-- **Prove the contract before the ecosystem:** Start with a small end-to-end example that demonstrates application identity, discovery, execution in a host, and capability boundaries. Avoid committing the project to a full blockchain or a single runtime before the core model is validated.
+- **Prove the contract before the ecosystem:** Start with a small end-to-end example that demonstrates application identity, discovery, execution in a host, and capability boundaries. Define the blockchain’s required role and ledger semantics early, while deferring a custom consensus network until the core model is validated.
 
 A useful test for future features is: **does this make it easier for the same application to retain its identity and run in a genuinely different environment, or is it only another way to package and distribute a conventional app?** Both may be useful, but the former is the distinctive Mycelium vision.
