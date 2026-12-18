@@ -1341,6 +1341,98 @@ mod tests {
         assert!(validate_event_export_group(false, true, false).is_err());
     }
 
+    fn validate_wat_module(source: &str) -> Result<()> {
+        let wasm = wat::parse_str(source)?;
+        validate_guest_module(&wasm)
+    }
+
+    #[test]
+    fn accepts_minimal_abi_v0_module_and_allowed_host_imports() {
+        let minimal = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "mycelium_start") (result i32) i32.const 0))
+        "#;
+        validate_wat_module(minimal).unwrap();
+
+        let imports_and_events = r#"
+            (module
+              (import "mycelium_host_v0" "log" (func (param i32 i32)))
+              (import "mycelium_host_v0" "ui_submit" (func (param i32 i32)))
+              (import "mycelium_host_v0" "frame_submit"
+                (func (param i32 i32 i32 i32)))
+              (memory (export "memory") 1)
+              (func $event (param i32 i32))
+              (func $alloc (param i32) (result i32) i32.const 0)
+              (func $dealloc (param i32 i32))
+              (export "mycelium_event" (func $event))
+              (export "mycelium_alloc" (func $alloc))
+              (export "mycelium_dealloc" (func $dealloc))
+              (func (export "mycelium_start") (result i32) i32.const 0))
+        "#;
+        validate_wat_module(imports_and_events).unwrap();
+    }
+
+    #[test]
+    fn rejects_modules_outside_the_abi_v0_profile() {
+        let invalid_modules = [
+            (
+                "ambient non-Mycelium import",
+                r#"(module
+                    (import "wasi_snapshot_preview1" "fd_write"
+                      (func (param i32) (result i32)))
+                    (memory (export "memory") 1)
+                    (func (export "mycelium_start") (result i32) i32.const 0))"#,
+            ),
+            (
+                "wrong host import signature",
+                r#"(module
+                    (import "mycelium_host_v0" "log" (func (param i32)))
+                    (memory (export "memory") 1)
+                    (func (export "mycelium_start") (result i32) i32.const 0))"#,
+            ),
+            (
+                "module-level start function",
+                r#"(module
+                    (memory (export "memory") 1)
+                    (func $boot)
+                    (start $boot)
+                    (func (export "mycelium_start") (result i32) i32.const 0))"#,
+            ),
+            (
+                "unknown guest export",
+                r#"(module
+                    (memory (export "memory") 1)
+                    (func $helper)
+                    (export "helper" (func $helper))
+                    (func (export "mycelium_start") (result i32) i32.const 0))"#,
+            ),
+            (
+                "wrong startup signature",
+                r#"(module
+                    (memory (export "memory") 1)
+                    (func (export "mycelium_start")))"#,
+            ),
+            (
+                "partial event-delivery export group",
+                r#"(module
+                    (memory (export "memory") 1)
+                    (func (export "mycelium_event") (param i32 i32))
+                    (func (export "mycelium_start") (result i32) i32.const 0))"#,
+            ),
+            (
+                "multiple linear memories",
+                r#"(module
+                    (memory (export "memory") 1)
+                    (memory 1)
+                    (func (export "mycelium_start") (result i32) i32.const 0))"#,
+            ),
+        ];
+        for (case, module) in invalid_modules {
+            assert!(validate_wat_module(module).is_err(), "accepted {case}");
+        }
+    }
+
     #[test]
     fn rejects_non_wasm_artifacts_before_signing() {
         assert!(validate_guest_module(b"not wasm").is_err());
