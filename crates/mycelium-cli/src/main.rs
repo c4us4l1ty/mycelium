@@ -10,12 +10,14 @@ use mycelium_core::{
     PublisherTrustState, ReleasePayload, ReleaseVersionState, SignedKeyTransition, HOST_ABI,
     RELEASE_FORMAT, TRUST_PIN_FORMAT,
 };
-use mycelium_trust_store::OsTrustStore;
+use mycelium_trust_store::{NativeCatalogEntry, OsNativeCatalog, OsTrustStore};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +29,8 @@ use wasmparser::{
 
 const MAX_PROJECT_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_RELEASE_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+const MAX_DISCOVERY_INDEX_BYTES: usize = 1024 * 1024;
+const MAX_DISCOVERY_ENTRIES: usize = 1000;
 const MAX_PUBLISHER_KEY_RECORD_BYTES: usize = 16 * 1024;
 const MAX_TRUST_PIN_BYTES: usize = 16 * 1024;
 const MAX_TRUST_STATE_BYTES: usize = 16 * 1024;
@@ -77,6 +81,10 @@ enum Commands {
     TrustStoreInit(TrustStoreInitArgs),
     /// Apply the next authorized key transition to the operating-system credential store.
     TrustStoreAdvance(TrustStoreAdvanceArgs),
+    /// Search an optional public HTTPS index; index data is never treated as publisher trust.
+    Discover(DiscoverArgs),
+    /// Manage user-selected native launcher entries in the OS credential store.
+    Catalog(CatalogArgs),
 }
 
 #[derive(Debug, Args)]
@@ -252,6 +260,80 @@ struct TrustStoreAdvanceArgs {
     next_key: PathBuf,
 }
 
+#[derive(Debug, Args)]
+struct DiscoverArgs {
+    /// HTTPS URL of an optional JSON index; entries only locate publisher origins.
+    #[arg(long)]
+    index: String,
+    /// Filter by app ID or signed app name, case-insensitively.
+    #[arg(long)]
+    query: Option<String>,
+    /// Maximum number of records to verify from this selected index.
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicDiscoveryIndex {
+    format: String,
+    entries: Vec<PublicDiscoveryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicDiscoveryEntry {
+    app_id: String,
+    name: String,
+    origin: String,
+}
+
+#[derive(Debug, Args)]
+struct CatalogArgs {
+    #[command(subcommand)]
+    command: CatalogCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum CatalogCommands {
+    /// Add a launcher shortcut after OS-backed publisher trust has been initialized.
+    Add(CatalogAddArgs),
+    /// List user-selected entries; this does not fetch or update app releases.
+    List,
+    /// Remove a launcher shortcut without deleting the separately protected publisher trust state.
+    Remove(CatalogRemoveArgs),
+    /// Fetch and launch a selected app from its saved publisher HTTPS origin.
+    Launch(CatalogLaunchArgs),
+}
+
+#[derive(Debug, Args)]
+struct CatalogAddArgs {
+    #[arg(long)]
+    app_id: String,
+    #[arg(long)]
+    name: String,
+    /// HTTPS release directory (not a trust anchor).
+    #[arg(long)]
+    origin: String,
+}
+
+#[derive(Debug, Args)]
+struct CatalogRemoveArgs {
+    #[arg(long)]
+    app_id: String,
+}
+
+#[derive(Debug, Args)]
+struct CatalogLaunchArgs {
+    #[arg(long)]
+    app_id: String,
+    #[arg(long)]
+    host_binary: PathBuf,
+    /// Optional local SemVer rollback floor; this file is not protected from rollback.
+    #[arg(long)]
+    release_state: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectConfig {
@@ -290,6 +372,8 @@ fn main() -> Result<()> {
         Commands::TrustStateAdvance(args) => trust_state_advance(args),
         Commands::TrustStoreInit(args) => trust_store_init(args),
         Commands::TrustStoreAdvance(args) => trust_store_advance(args),
+        Commands::Discover(args) => discover(args),
+        Commands::Catalog(args) => catalog(args),
     }
 }
 
@@ -1073,6 +1157,281 @@ fn trust_store_advance(args: TrustStoreAdvanceArgs) -> Result<()> {
     Ok(())
 }
 
+fn discover(args: DiscoverArgs) -> Result<()> {
+    if args.limit == 0 || args.limit > 100 {
+        bail!("discovery result limit must be between 1 and 100");
+    }
+    let index_url = Url::parse(&args.index).context("parsing public discovery index URL")?;
+    if index_url.scheme() != "https"
+        || index_url.host_str().is_none()
+        || !index_url.username().is_empty()
+        || index_url.password().is_some()
+        || index_url.fragment().is_some()
+    {
+        bail!("public discovery index must use HTTPS and contain no credentials or fragment");
+    }
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .timeout_write(std::time::Duration::from_secs(10))
+        .build();
+    let bytes = fetch_bounded(&agent, &index_url, MAX_DISCOVERY_INDEX_BYTES)?;
+    let index: PublicDiscoveryIndex =
+        serde_json::from_slice(&bytes).context("parsing public discovery index")?;
+    validate_discovery_index(&index)?;
+    let matching = select_discovery_entries(&index, args.query.as_deref(), args.limit);
+    if matching.is_empty() {
+        println!(
+            "No public discovery records matched. Index contents are untrusted hints, not an app catalog or publisher trust."
+        );
+        return Ok(());
+    }
+
+    for entry in matching {
+        let origin = parse_https_origin(&entry.origin)?;
+        let release_url = origin_resource_url(&origin, "release.json")?;
+        let key_url = origin_resource_url(&origin, "publisher.public.json")?;
+        let release: mycelium_core::SignedRelease = serde_json::from_slice(&fetch_bounded(
+            &agent,
+            &release_url,
+            MAX_RELEASE_DESCRIPTOR_BYTES,
+        )?)
+        .context("parsing discovered release descriptor")?;
+        let public_key: PublisherPublicKey = serde_json::from_slice(&fetch_bounded(
+            &agent,
+            &key_url,
+            MAX_PUBLISHER_KEY_RECORD_BYTES,
+        )?)
+        .context("parsing discovered publisher key")?;
+        release.payload.validate()?;
+        if release.payload.app.id != entry.app_id || release.payload.app.name != entry.name {
+            bail!(
+                "discovery index metadata does not match the publisher-signed release at {}",
+                origin
+            );
+        }
+        ensure_release_origin_allowed(&release, &origin)?;
+        verify_release(&release, &public_key)
+            .context("verifying discovered publisher-signed release metadata")?;
+        println!(
+            "{}\t{}\t{}\tkey {}\trelease {}\t{}",
+            release.payload.app.id,
+            escape_terminal_text(&release.payload.app.name),
+            escape_terminal_text(&release.payload.app.version),
+            public_key.key_id,
+            release.release_hash,
+            origin
+        );
+    }
+    println!(
+        "Discovery results and publisher keys are not trust anchors. Independently compare a fingerprint, initialize OS trust, then explicitly add a catalog entry."
+    );
+    println!(
+        "Only index and signed descriptor/key metadata were fetched; no Wasm artifact was downloaded or cached."
+    );
+    Ok(())
+}
+
+fn validate_public_discovery_origin(origin: &Url) -> Result<()> {
+    let host = origin
+        .host_str()
+        .context("discovery origin has no hostname")?
+        .to_ascii_lowercase();
+    if host.parse::<IpAddr>().is_ok()
+        || [
+            ".localhost",
+            ".local",
+            ".internal",
+            ".lan",
+            ".home",
+            ".home.arpa",
+            ".test",
+        ]
+        .iter()
+        .any(|suffix| host == suffix.trim_start_matches('.') || host.ends_with(*suffix))
+    {
+        bail!("public discovery records must use a public DNS hostname, not a local or literal-IP origin");
+    }
+    Ok(())
+}
+
+fn validate_discovery_index(index: &PublicDiscoveryIndex) -> Result<()> {
+    if index.format != "mycelium.discovery-index.v0" {
+        bail!("unsupported public discovery index format");
+    }
+    if index.entries.len() > MAX_DISCOVERY_ENTRIES {
+        bail!("public discovery index exceeds {MAX_DISCOVERY_ENTRIES} entries");
+    }
+    let mut seen = BTreeSet::new();
+    for entry in &index.entries {
+        if entry.name.trim().is_empty()
+            || entry.name.len() > 120
+            || entry.name.chars().any(char::is_control)
+            || entry.origin.len() > 1500
+        {
+            bail!("discovery index contains an invalid name or oversized origin");
+        }
+        let pin = PublisherTrustPin {
+            format: TRUST_PIN_FORMAT.into(),
+            app_id: entry.app_id.clone(),
+            key_id: "0".repeat(64),
+        };
+        pin.validate().context("discovery index contains an invalid app ID")?;
+        let origin = parse_https_origin(&entry.origin)?;
+        validate_public_discovery_origin(&origin)?;
+        if origin.as_str() != entry.origin {
+            bail!("discovery index origins must be canonical HTTPS directory URLs");
+        }
+        if !seen.insert((entry.app_id.clone(), origin.to_string())) {
+            bail!("discovery index contains a duplicate app/origin record");
+        }
+    }
+    Ok(())
+}
+
+fn select_discovery_entries<'a>(
+    index: &'a PublicDiscoveryIndex,
+    query: Option<&str>,
+    limit: usize,
+) -> Vec<&'a PublicDiscoveryEntry> {
+    let query = query.map(str::to_lowercase);
+    index
+        .entries
+        .iter()
+        .filter(|entry| {
+            query.as_ref().is_none_or(|query| {
+                entry.app_id.to_lowercase().contains(query.as_str())
+                    || entry.name.to_lowercase().contains(query.as_str())
+            })
+        })
+        .take(limit)
+        .collect()
+}
+
+fn escape_terminal_text(value: &str) -> String {
+    value.chars().flat_map(char::escape_default).collect()
+}
+
+fn catalog(args: CatalogArgs) -> Result<()> {
+    match args.command {
+        CatalogCommands::Add(args) => catalog_add(args),
+        CatalogCommands::List => catalog_list(),
+        CatalogCommands::Remove(args) => catalog_remove(args),
+        CatalogCommands::Launch(args) => catalog_launch(args),
+    }
+}
+
+fn catalog_add(args: CatalogAddArgs) -> Result<()> {
+    let _lock = native_catalog_lock()?;
+    let trust = OsTrustStore::default()
+        .load(&args.app_id)
+        .context("loading OS-backed trust state before cataloging app")?
+        .context(
+            "initialize OS-backed trust with an independently verified publisher pin before adding a catalog shortcut",
+        )?;
+    let origin = parse_https_origin(&args.origin)?;
+    let entry = NativeCatalogEntry::new(args.app_id, args.name, origin.as_str())?;
+    OsNativeCatalog::default().add(entry.clone())?;
+    println!(
+        "Added {} ({}) at {} to the OS-protected native catalog",
+        entry.name,
+        entry.app_id,
+        entry.origin
+    );
+    println!(
+        "The catalog stores a launch location only; each launch still verifies against publisher key {} in the OS trust store.",
+        trust.key_id
+    );
+    println!("This shortcut does not download or cache the app until you explicitly launch it.");
+    Ok(())
+}
+
+fn catalog_list() -> Result<()> {
+    let entries = OsNativeCatalog::default().list()?;
+    if entries.is_empty() {
+        println!(
+            "Native catalog is empty. Add an app only after initializing its OS-backed publisher trust."
+        );
+        return Ok(());
+    }
+    let trust_store = OsTrustStore::default();
+    for entry in entries {
+        let trust = trust_store
+            .load(&entry.app_id)
+            .context("loading catalog publisher trust")?;
+        match trust {
+            Some(state) => println!(
+                "{}\t{}\t{}\tkey {}",
+                entry.app_id, entry.name, entry.origin, state.key_id
+            ),
+            None => println!("{}\t{}\t{}\tTRUST MISSING", entry.app_id, entry.name, entry.origin),
+        }
+    }
+    Ok(())
+}
+
+fn catalog_remove(args: CatalogRemoveArgs) -> Result<()> {
+    let _lock = native_catalog_lock()?;
+    let entry = OsNativeCatalog::default().remove(&args.app_id)?;
+    println!(
+        "Removed {} ({}) from the native catalog; its separately stored publisher trust was left unchanged",
+        entry.name,
+        entry.app_id
+    );
+    Ok(())
+}
+
+fn catalog_launch(args: CatalogLaunchArgs) -> Result<()> {
+    let entry = OsNativeCatalog::default()
+        .get(&args.app_id)?
+        .with_context(|| format!("app `{}` is not in the native catalog", args.app_id))?;
+    OsTrustStore::default()
+        .load(&entry.app_id)
+        .context("loading OS-backed publisher trust before catalog launch")?
+        .context("publisher trust is missing; refusing to launch catalog entry")?;
+    run(RunArgs {
+        release: None,
+        origin: Some(entry.origin),
+        key: None,
+        host_binary: args.host_binary,
+        pin: None,
+        state: None,
+        os_trust_store: true,
+        release_state: args.release_state,
+    })
+}
+
+fn native_catalog_lock() -> Result<std::fs::File> {
+    let config_root = if let Some(path) = std::env::var_os("XDG_CONFIG_HOME") {
+        PathBuf::from(path).join("mycelium")
+    } else if let Some(path) = std::env::var_os("APPDATA") {
+        PathBuf::from(path).join("Mycelium")
+    } else {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .context("cannot locate the user's configuration directory")?;
+        PathBuf::from(home).join(".config").join("mycelium")
+    };
+    fs::create_dir_all(&config_root).context("creating native catalog lock directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_root, fs::Permissions::from_mode(0o700))?;
+    }
+    let lock_path = config_root.join("catalog.lock");
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(&lock_path).context("opening native catalog lock")?;
+    lock.lock_exclusive().context("locking native catalog")?;
+    Ok(lock)
+}
+
 fn create_trust_pin(
     app_id: &str,
     public_key: &PublisherPublicKey,
@@ -1519,6 +1878,39 @@ mod tests {
             capabilities: vec![],
             origins: None,
         }
+    }
+
+    #[test]
+    fn public_discovery_index_is_a_bounded_locator_and_filter_only() {
+        let index = PublicDiscoveryIndex {
+            format: "mycelium.discovery-index.v0".into(),
+            entries: vec![
+                PublicDiscoveryEntry {
+                    app_id: "studio.demo".into(),
+                    name: "Demo".into(),
+                    origin: "https://apps.example/demo/".into(),
+                },
+                PublicDiscoveryEntry {
+                    app_id: "studio.other".into(),
+                    name: "Other".into(),
+                    origin: "https://other.example/app/".into(),
+                },
+            ],
+        };
+        validate_discovery_index(&index).unwrap();
+        assert_eq!(select_discovery_entries(&index, Some("DEMO"), 10).len(), 1);
+        assert!(select_discovery_entries(&index, Some("missing"), 10).is_empty());
+        assert_eq!(escape_terminal_text("safe\u{001b}[31m"), "safe\\u{1b}[31m");
+
+        let mut invalid = index.clone();
+        invalid.entries[1].origin = "http://other.example/app/".into();
+        assert!(validate_discovery_index(&invalid).is_err());
+        invalid.entries[1] = invalid.entries[0].clone();
+        assert!(validate_discovery_index(&invalid).is_err());
+        for origin in ["https://127.0.0.1/", "https://service.local/", "https://router.home.arpa/"] {
+            assert!(validate_public_discovery_origin(&Url::parse(origin).unwrap()).is_err());
+        }
+        assert!(validate_public_discovery_origin(&Url::parse("https://publisher.example/").unwrap()).is_ok());
     }
 
     fn run_args(pin: Option<PathBuf>, state: Option<PathBuf>, os_trust_store: bool) -> RunArgs {
