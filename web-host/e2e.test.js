@@ -35,7 +35,7 @@ const wasmName = (name) => {
   return [...u32(bytes.length), ...bytes];
 };
 
-function networkGuest(apiOrigin) {
+function networkGuest(apiOrigin, startupStatus = 0) {
   const request = JSON.stringify({
     abi: "mycelium.network-request.v0",
     type: "request",
@@ -75,7 +75,8 @@ function networkGuest(apiOrigin) {
   ];
   const bodies = [
     [0, 0x41, ...s32(64), 0x41, ...s32(uiBytes.length), 0x10, 2,
-      0x41, ...s32(requestPointer), 0x41, ...s32(requestBytes.length), 0x10, 0, 0x0b],
+      0x41, ...s32(requestPointer), 0x41, ...s32(requestBytes.length), 0x10, 0,
+      0x1a, 0x41, ...s32(startupStatus), 0x0b],
     [0, 0x20, 0, 0x20, 1, 0x10, 1, 0x0b],
     [0, 0x41, ...s32(256), 0x0b],
     [0, 0x0b],
@@ -178,6 +179,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     send(response, 200, readFileSync(file), {
       "Content-Type": `${type}; charset=utf-8`,
       "Content-Security-Policy": hostCsp,
+      "Origin-Agent-Cluster": "?1",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
     });
@@ -319,6 +321,12 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     releaseEnvelope = signedReleaseAt(version);
     writeFileSync(join(publishedDirectory, "release.json"), JSON.stringify(releaseEnvelope));
   };
+  const publishNextArtifact = (nextArtifact) => {
+    artifact = Buffer.from(nextArtifact);
+    payload.artifact.size = artifact.byteLength;
+    payload.artifact.sha256 = createHash("sha256").update(artifact).digest("hex");
+    writeFileSync(join(publishedDirectory, "app.wasm"), artifact);
+  };
 
   let browser;
   try {
@@ -338,6 +346,8 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
 
     // Mycelium launcher: the shortcut stores only an origin link; the app is fetched at launch.
     await page.goto(`${hostOrigin}/launcher.html`);
+    assert.equal(await page.evaluate(() => self.originAgentCluster), true,
+      "the runtime host should opt into an origin-keyed agent cluster when supported by Chromium");
     await page.locator("#shortcut-name").fill("Phase 3 fixture");
     await page.locator("#shortcut-app-id").fill("studio.phase3.demo");
     await page.locator("#shortcut-origin").fill(appOrigin);
@@ -392,6 +402,25 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await page.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.2.0"));
     await waitUntil(() => backendRequests.length === 2);
     assert.equal(await page.evaluate(() => localStorage.getItem("mycelium.version-floor.v0:studio.phase3.demo")), "0.2.0");
+
+    // A correctly signed newer release whose guest startup fails must not advance rollback state or perform queued egress.
+    const stableArtifact = artifact;
+    const stableVersion = "0.2.0";
+    publishNextArtifact(networkGuest(apiOrigin, 1));
+    publishNextRelease("0.3.0");
+    const failedStartPage = await context.newPage();
+    await failedStartPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+    await failedStartPage.locator("#key-id").fill(keyId);
+    await failedStartPage.locator("#launch").click();
+    await failedStartPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Guest startup failed with status 1"));
+    assert.equal(await failedStartPage.locator("#app").isVisible(), false,
+      "guest UI from a failed startup must remain buffered and undisplayed");
+    assert.equal(await failedStartPage.evaluate(() => localStorage.getItem("mycelium.version-floor.v0:studio.phase3.demo")), stableVersion,
+      "a failed startup must not advance the browser rollback floor");
+    assert.equal(backendRequests.length, 2, "network requests queued during failed startup must never leave the worker");
+    publishNextArtifact(stableArtifact);
+    publishNextRelease(stableVersion);
+
     publishNextRelease("0.1.0");
     const staleTransferStart = publisherTransfers.length;
     const stalePage = await context.newPage();
@@ -475,6 +504,11 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     assert.equal(await appFrame.locator("#launch").isVisible(), true);
     assert.equal(await appFrame.locator("#launch").evaluate(() => isSecureContext), true,
       "embedded host must run in a secure HTTPS context with the tested CSP response policy");
+    assert.equal(await appFrame.locator("#launch").evaluate(() => self.originAgentCluster), true,
+      "embedded runtime should retain its origin-keyed agent cluster");
+    assert.equal(await appFrame.locator("#launch").evaluate(() => {
+      try { void parent.document; return false; } catch (error) { return error.name === "SecurityError"; }
+    }), true, "cross-origin publisher page must not read the runtime document");
     assert.equal(await appFrame.locator("#origin").inputValue(), appOrigin);
     assert.equal(await appFrame.locator("#app-id").inputValue(), "studio.phase3.demo");
     assert.equal(await appFrame.locator("#key-id").inputValue(), keyId);
@@ -513,12 +547,13 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
 
     const measuredTransfers = publisherTransfers.slice(transferByteStart);
     const artifactTransfers = measuredTransfers.filter((transfer) => transfer.path.endsWith("app.wasm")).length;
-    assert.equal(artifactTransfers, 4, "three launches transfer the selected artifact; one tampered artifact is transferred but rejected before execution");
-    assert.equal(measuredTransfers.length, 18,
-      "three launches transfer descriptor, key, and artifact; canceled-consent, stale, and interrupted attempts stop after metadata; the tampered attempt transfers one artifact");
+    assert.equal(artifactTransfers, 5,
+      "three successful launches plus failed-startup and tampered fixtures transfer artifacts, but only the three successful guests run");
+    assert.equal(measuredTransfers.length, 21,
+      "three successful launches, failed-startup and tampered attempts transfer artifacts; canceled-consent, stale, and interrupted attempts stop after metadata");
     const completedResponseBytes = measuredTransfers.reduce((total, transfer) => total + transfer.size, 0);
     assert(completedResponseBytes > 0);
-    console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; 3 artifacts launched, 1 tampered artifact rejected; ${completedResponseBytes} complete publisher-response bytes counted (stale/interrupted metadata included, partial bytes excluded); canceled after ${interruptedArtifactBytes}/${artifact.byteLength} artifact bytes; rollback, offline, and 503 failed closed; no artifact cache reused.`);
+    console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; 3 guests started, failed-startup egress/UI suppressed, tampered artifact rejected; ${completedResponseBytes} complete publisher-response bytes counted (stale/interrupted metadata included, partial bytes excluded); canceled after ${interruptedArtifactBytes}/${artifact.byteLength} artifact bytes; rollback, offline, and 503 failed closed; no artifact cache reused.`);
     await context.close();
   } finally {
     await browser?.close();

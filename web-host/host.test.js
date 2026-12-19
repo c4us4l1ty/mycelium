@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import {
+  admitGuestEvent,
   assertSelectedReleaseOrigin,
   canonicalJson,
   compareSemver,
@@ -61,6 +62,50 @@ const s32 = (number) => {
 const wasmSection = (id, payload) => [id, ...u32(payload.length), ...payload];
 const wasmName = (name) => { const bytes = [...new TextEncoder().encode(name)]; return [...u32(bytes.length), ...bytes]; };
 
+function findSectionOffset(bytes, targetId) {
+  let offset = 8;
+  while (offset < bytes.length) {
+    const sectionOffset = offset;
+    const id = bytes[offset++];
+    let size = 0;
+    let shift = 0;
+    for (;;) {
+      const byte = bytes[offset++];
+      size += (byte & 0x7f) * 2 ** shift;
+      if ((byte & 0x80) === 0) break;
+      shift += 7;
+    }
+    if (id === targetId) return sectionOffset;
+    offset += size;
+  }
+  return -1;
+}
+
+function guestWithTables(tables = []) {
+  const sections = [
+    wasmSection(1, [1, 0x60, 0, 1, 0x7f]),
+    wasmSection(3, [1, 0]),
+  ];
+  if (tables.length > 0) {
+    const tablePayload = [
+      ...u32(tables.length),
+      ...tables.flatMap(({ minimum = 1, maximum, elementType = 0x70 }) => [
+        elementType,
+        ...u32(maximum === undefined ? 0 : 1),
+        ...u32(minimum),
+        ...(maximum === undefined ? [] : u32(maximum)),
+      ]),
+    ];
+    sections.push(wasmSection(4, tablePayload));
+  }
+  sections.push(
+    wasmSection(5, [1, 1, ...u32(1), ...u32(1024)]),
+    wasmSection(7, [2, ...wasmName("memory"), 2, 0, ...wasmName("mycelium_start"), 0, 0]),
+    wasmSection(10, [1, 4, 0, 0x41, 0, 0x0b]),
+  );
+  return new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, ...sections.flat()]);
+}
+
 function guestWithNetworkRequest(request = {
   abi: "mycelium.network-request.v0",
   type: "request",
@@ -68,7 +113,7 @@ function guestWithNetworkRequest(request = {
   url: "https://api.example/login",
   method: "POST",
   body: JSON.stringify({ email: "test@example.com" }),
-}) {
+}, startupStatus = 0) {
   const requestBytes = [...new TextEncoder().encode(JSON.stringify(request))];
   const types = [5,
     0x60, 2, 0x7f, 0x7f, 1, 0x7f,
@@ -86,7 +131,7 @@ function guestWithNetworkRequest(request = {
     ...wasmName("mycelium_dealloc"), 0, 4,
   ];
   const bodies = [
-    [0, 0x41, ...s32(64), 0x41, ...s32(requestBytes.length), 0x10, 0, 0x0b],
+    [0, 0x41, ...s32(64), 0x41, ...s32(requestBytes.length), 0x10, 0, 0x1a, 0x41, ...s32(startupStatus), 0x0b],
     [0, 0x0b],
     [0, 0x41, ...s32(256), 0x0b],
     [0, 0x0b],
@@ -101,7 +146,7 @@ function guestWithNetworkRequest(request = {
   ]);
 }
 
-function guestWithHostOutputs() {
+function guestWithHostOutputs(startupStatus = 0) {
   const ui = '{"abi":"mycelium.ui.v0","title":"Worker","elements":[]}';
   const log = "hello";
   const uiBytes = [...new TextEncoder().encode(ui)];
@@ -121,7 +166,7 @@ function guestWithHostOutputs() {
     0x41, ...s32(logPointer), 0x41, ...s32(log.length), 0x10, 0,
     0x41, ...s32(uiPointer), 0x41, ...s32(uiBytes.length), 0x10, 1,
     0x41, ...s32(framePointer), 0x41, 1, 0x41, 1, 0x41, 4, 0x10, 2,
-    0x41, 0, 0x0b,
+    0x41, ...s32(startupStatus), 0x0b,
   ];
   const code = [1, ...u32(body.length), ...body];
   const dataSection = [1, 0, 0x41, ...s32(64), 0x0b, ...u32(data.length), ...data];
@@ -152,6 +197,13 @@ test("browser rollback checker orders canonical SemVer and rejects malformed ver
   assert.equal(compareSemver("1.2.3-alpha", "1.2.3-alpha.1"), -1);
   assert.throws(() => compareSemver("01.2.3", "1.2.3"), /canonical SemVer/);
   assert.throws(() => compareSemver("1.2.3-01", "1.2.3"), /noncanonical/);
+});
+
+test("host limits guest UI events to 120 per rolling minute", () => {
+  const timestamps = [];
+  for (let index = 0; index < 120; index += 1) assert.equal(admitGuestEvent(timestamps, index * 100), true);
+  assert.equal(admitGuestEvent(timestamps, 12_000), false);
+  assert.equal(admitGuestEvent(timestamps, 60_000), true, "events outside the rolling window free budget");
 });
 
 test("canonical JSON sorts object keys and preserves array order", () => {
@@ -282,9 +334,78 @@ test("browser worker starts a basic Wasm guest and refuses unsupported events", 
   assert.equal(messages[0].type, "started");
   assert.equal(messages[0].status, 0);
   assert.equal(messages[0].events, false);
+  await self.onmessage({ data: { type: "activate" } });
   await self.onmessage({ data: { type: "event", event: { abi: "mycelium.event.v0", type: "button_activate", target_id: "go" } } });
   assert.equal(messages[1].type, "error");
   assert.match(messages[1].message, /does not support event delivery/);
+});
+
+test("browser worker caps table counts/growth and rejects unbounded tables", async () => {
+  const workerSource = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
+  const run = async (bytes) => {
+    const messages = [];
+    const self = {};
+    vm.runInContext(workerSource, vm.createContext({
+      self,
+      postMessage: (message) => messages.push(message),
+      WebAssembly,
+      TextDecoder,
+      TextEncoder,
+      Uint8Array,
+      Number,
+      Error,
+    }));
+    await self.onmessage({ data: { type: "init", bytes: bytes.buffer } });
+    return messages;
+  };
+
+  const bounded = await run(guestWithTables([{ minimum: 1, maximum: 4096 }]));
+  assert.equal(bounded.at(-1).type, "started");
+  const unbounded = await run(guestWithTables([{ minimum: 1 }]));
+  assert.equal(unbounded[0].type, "error");
+  assert.match(unbounded[0].message, /declare a non-shared 32-bit maximum/);
+  const oversized = await run(guestWithTables([{ minimum: 1, maximum: 4097 }]));
+  assert.equal(oversized[0].type, "error");
+  assert.match(oversized[0].message, /4096 elements/);
+  const tooMany = await run(guestWithTables(Array.from({ length: 5 }, () => ({ minimum: 0, maximum: 1 }))));
+  assert.equal(tooMany[0].type, "error");
+  assert.match(tooMany[0].message, /Wasm tables exceeds/);
+  const outOfOrder = guestWithTables([{ minimum: 1, maximum: 32 }]);
+  const tableSection = findSectionOffset(outOfOrder, 4);
+  assert.notEqual(tableSection, -1);
+  outOfOrder[tableSection] = 2;
+  const orderResult = await run(outOfOrder);
+  assert.equal(orderResult[0].type, "error");
+  assert.match(orderResult[0].message, /duplicated or out of order/);
+});
+
+test("browser worker parser contains deterministic malformed-module mutation corpus", async () => {
+  const workerSource = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
+  const baseline = guestWithTables([{ minimum: 1, maximum: 32 }]);
+  let seed = 0x5eed1234;
+  for (let sample = 0; sample < 64; sample += 1) {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    const bytes = baseline.slice();
+    const offset = 8 + ((seed >>> 0) % (bytes.length - 8));
+    bytes[offset] ^= ((seed >>> 24) & 0xff) || 1;
+    const messages = [];
+    const self = {};
+    vm.runInContext(workerSource, vm.createContext({
+      self,
+      postMessage: (message) => messages.push(message),
+      WebAssembly,
+      TextDecoder,
+      TextEncoder,
+      Uint8Array,
+      Number,
+      Error,
+    }));
+    await self.onmessage({ data: { type: "init", bytes: bytes.buffer } });
+    assert.equal(messages.length, 1, `mutation ${sample} must produce exactly one terminal worker result`);
+    assert.ok(["error", "started"].includes(messages[0].type), `mutation ${sample} escaped the worker result contract`);
+  }
 });
 
 test("compiled Rust SDK fixture runs within the browser-host module profile when CI supplies it", async (t) => {
@@ -310,6 +431,7 @@ test("compiled Rust SDK fixture runs within the browser-host module profile when
   const wasm = new Uint8Array(readFileSync(fixturePath));
   assert.equal(WebAssembly.validate(wasm), true);
   await self.onmessage({ data: { type: "init", bytes: wasm.buffer } });
+  await self.onmessage({ data: { type: "activate" } });
   const started = messages.find((message) => message.type === "started");
   assert.ok(started, JSON.stringify(messages));
   assert.equal(started.status, 0);
@@ -405,6 +527,7 @@ test("browser HTTPS capability enforces grants, bounds, CORS, and credential-fre
   const guest = guestWithNetworkRequest();
   assert.equal(WebAssembly.validate(guest), true);
   await self.onmessage({ data: { type: "init", bytes: guest.buffer, networkOrigins: ["https://api.example"] } });
+  await self.onmessage({ data: { type: "activate" } });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(messages.find((message) => message.type === "started").status, 0);
   assert.equal(messages.find((message) => message.type === "network_complete").status, 200);
@@ -438,6 +561,7 @@ test("browser HTTPS capability enforces grants, bounds, CORS, and credential-fre
   await offlineSelf.onmessage({ data: {
     type: "init", bytes: offlineGuest.buffer, networkOrigins: ["https://api.example"],
   } });
+  await offlineSelf.onmessage({ data: { type: "activate" } });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(offlineMessages.find((message) => message.type === "network_complete").status, 0);
 
@@ -498,12 +622,58 @@ test("browser worker bounds and forwards guest logs, UI, and RGBA frames", async
   const guest = guestWithHostOutputs();
   assert.equal(WebAssembly.validate(guest), true);
   await self.onmessage({ data: { type: "init", bytes: guest.buffer } });
-  assert.deepEqual(messages.map((message) => message.type), ["log", "ui", "frame", "started"]);
-  assert.equal(messages[0].text, "hello");
-  assert.equal(JSON.parse(messages[1].json).title, "Worker");
-  assert.equal(messages[2].width, 1);
-  assert.deepEqual([...new Uint8Array(messages[2].rgba)], [24, 128, 220, 255]);
-  assert.equal(messages[3].status, 0);
+  assert.deepEqual(messages.map((message) => message.type), ["started"], "startup output stays buffered until host activation");
+  await self.onmessage({ data: { type: "activate" } });
+  assert.deepEqual(messages.map((message) => message.type), ["started", "log", "ui", "frame"]);
+  assert.equal(messages[1].text, "hello");
+  assert.equal(JSON.parse(messages[2].json).title, "Worker");
+  assert.equal(messages[3].width, 1);
+  assert.deepEqual([...new Uint8Array(messages[3].rgba)], [24, 128, 220, 255]);
+  assert.equal(messages[0].status, 0);
+});
+
+test("failed startup discards guest output and never dispatches queued HTTPS requests", async () => {
+  const workerSource = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
+  const outputMessages = [];
+  const outputSelf = {};
+  vm.runInContext(workerSource, vm.createContext({
+    self: outputSelf,
+    postMessage: (message) => outputMessages.push(message),
+    WebAssembly,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Number,
+    Error,
+  }));
+  const outputGuest = guestWithHostOutputs(1);
+  await outputSelf.onmessage({ data: { type: "init", bytes: outputGuest.buffer } });
+  assert.deepEqual(outputMessages.map((message) => message.type), ["started"]);
+  assert.equal(outputMessages[0].status, 1);
+
+  const requestMessages = [];
+  let fetchCount = 0;
+  const requestSelf = {};
+  vm.runInContext(workerSource, vm.createContext({
+    self: requestSelf,
+    postMessage: (message) => requestMessages.push(message),
+    WebAssembly,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Number,
+    Error,
+    URL,
+    fetch: async () => { fetchCount += 1; throw new Error("must not fetch during failed startup"); },
+  }));
+  const requestGuest = guestWithNetworkRequest(undefined, 1);
+  await requestSelf.onmessage({ data: {
+    type: "init", bytes: requestGuest.buffer, networkOrigins: ["https://api.example"],
+  } });
+  assert.deepEqual(requestMessages.map((message) => message.type), ["started"]);
+  assert.equal(requestMessages[0].status, 1);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(fetchCount, 0, "a nonzero mycelium_start cannot trigger queued external requests");
 });
 
 test("UI validation bounds safe structured controls and rejects duplicate IDs", () => {

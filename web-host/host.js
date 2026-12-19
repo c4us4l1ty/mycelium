@@ -4,6 +4,8 @@ const MAX_WASM_BYTES = 128 * 1024 * 1024;
 const MAX_UI_BYTES = 32 * 1024;
 const MAX_LOG_BYTES = 8 * 1024;
 const CALL_TIMEOUT_MS = 5000;
+const GUEST_EVENTS_PER_MINUTE = 120;
+const GUEST_EVENT_WINDOW_MS = 60_000;
 const VERSION_FLOOR_PREFIX = "mycelium.version-floor.v0:";
 let activeLaunchController;
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
@@ -240,6 +242,13 @@ export function compareSemver(left, right) {
     else if (a.prerelease[index] !== b.prerelease[index]) return a.prerelease[index] < b.prerelease[index] ? -1 : 1;
   }
   return 0;
+}
+
+export function admitGuestEvent(timestamps, now) {
+  while (timestamps.length > 0 && now - timestamps[0] >= GUEST_EVENT_WINDOW_MS) timestamps.shift();
+  if (timestamps.length >= GUEST_EVENTS_PER_MINUTE) return false;
+  timestamps.push(now);
+  return true;
 }
 
 function checkVersionFloor(release) {
@@ -544,12 +553,13 @@ async function launch(origin, pin, signal) {
   const versionFloor = verified.launchAuthorization;
   document.querySelector("#cancel-launch").hidden = true;
   if (sectionHasStartSection(verified.artifact)) throw new Error("ABI v0 modules must not contain an implicit Wasm start section");
-  saveVersionFloor(versionFloor);
   setStatus(`Verified ${verified.release.payload.app.id}@${verified.release.payload.app.version}; loading guest locally…`);
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module", name: "mycelium-guest" });
   window.currentGuestWorker = worker;
   let activeUi = new Map();
   let eventsEnabled = false;
+  let guestCallInFlight = false;
+  const guestEventTimes = [];
   let callTimer;
   const armCallTimeout = () => {
     clearTimeout(callTimer);
@@ -565,6 +575,15 @@ async function launch(origin, pin, signal) {
       setStatus("This event is unavailable or does not match the current guest UI.", "error");
       return;
     }
+    if (guestCallInFlight) {
+      setStatus("Guest is still processing an event; additional input was not queued.", "error");
+      return;
+    }
+    if (!admitGuestEvent(guestEventTimes, performance.now())) {
+      setStatus("Guest event rate limit reached; input is paused for this launch.", "error");
+      return;
+    }
+    guestCallInFlight = true;
     armCallTimeout();
     worker.postMessage({ type: "event", event });
   };
@@ -572,13 +591,21 @@ async function launch(origin, pin, signal) {
     const message = event.data;
     if (message.type === "started" || message.type === "event_done") {
       clearTimeout(callTimer);
+      if (message.type === "event_done") guestCallInFlight = false;
       if (message.type === "started" && message.status !== 0) {
         worker.terminate();
         setStatus(`Guest startup failed with status ${message.status}.`, "error");
         return;
       }
       if (message.type === "started") {
+        try { saveVersionFloor(versionFloor); }
+        catch (error) {
+          worker.terminate();
+          setStatus(error.message, "error");
+          return;
+        }
         eventsEnabled = message.events === true;
+        worker.postMessage({ type: "activate" });
         setStatus(`Running ${verified.release.payload.app.id}@${verified.release.payload.app.version} locally; no persistent app cache was created${eventsEnabled ? "" : "; guest events are unavailable"}.`, "success");
       }
     } else if (message.type === "ui") {
@@ -588,20 +615,23 @@ async function launch(origin, pin, signal) {
       try { renderFrame(message); }
       catch (error) { worker.terminate(); setStatus(error.message, "error"); }
     } else if (message.type === "network_callback_start") {
+      guestCallInFlight = true;
       armCallTimeout();
     } else if (message.type === "network_complete") {
+      guestCallInFlight = false;
       clearTimeout(callTimer);
       console.info("Mycelium HTTPS request completed with status:", message.status);
     } else if (message.type === "log") {
       console.info("Mycelium guest:", message.text);
     } else if (message.type === "error") {
       clearTimeout(callTimer);
+      guestCallInFlight = false;
       worker.terminate();
       setStatus(message.message, "error");
     }
   };
-  worker.onerror = () => { clearTimeout(callTimer); setStatus("Guest worker failed; it has been stopped.", "error"); };
-  worker.onmessageerror = () => { clearTimeout(callTimer); worker.terminate(); setStatus("Guest worker sent an unreadable message.", "error"); };
+  worker.onerror = () => { clearTimeout(callTimer); guestCallInFlight = false; setStatus("Guest worker failed; it has been stopped.", "error"); };
+  worker.onmessageerror = () => { clearTimeout(callTimer); guestCallInFlight = false; worker.terminate(); setStatus("Guest worker sent an unreadable message.", "error"); };
   const guestBytes = verified.artifact;
   worker.postMessage({ type: "init", bytes: guestBytes.buffer, networkOrigins: verified.networkOrigins }, [guestBytes.buffer]);
   armCallTimeout();
