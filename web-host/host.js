@@ -333,7 +333,7 @@ function hexBytes(hex) {
   return bytes;
 }
 
-async function verifyAndLoad(originText, pin, signal) {
+async function verifyAndLoad(originText, pin, signal, beforeArtifact = () => undefined) {
   const origin = new URL(originText);
   if (origin.protocol !== "https:" || origin.username || origin.password || origin.search || origin.hash) {
     throw new Error("release origin must be an HTTPS directory URL without credentials, query, or fragment");
@@ -353,6 +353,7 @@ async function verifyAndLoad(originText, pin, signal) {
   } catch (error) { throw new Error(`invalid release JSON: ${error.message}`); }
   const { artifactPath, networkOrigins } = await verifySignedRelease(release, publisher, pin);
   assertSelectedReleaseOrigin(release, origin.href);
+  const versionFloor = beforeArtifact(release);
 
   const artifactUrl = new URL(artifactPath.split("/").map(encodeURIComponent).join("/"), origin);
   if (artifactUrl.origin !== origin.origin || !artifactUrl.pathname.startsWith(origin.pathname)) {
@@ -363,7 +364,7 @@ async function verifyAndLoad(originText, pin, signal) {
   const artifactHash = new Uint8Array(await crypto.subtle.digest("SHA-256", artifact));
   const artifactHashHex = [...artifactHash].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   if (artifactHashHex !== release.payload.artifact.sha256) throw new Error("artifact digest does not match signed descriptor");
-  return { release, artifact, networkOrigins };
+  return { release, artifact, networkOrigins, versionFloor };
 }
 
 export function sectionHasStartSection(wasm) {
@@ -516,12 +517,12 @@ async function launch(origin, pin, signal) {
   if (typeof Worker === "undefined" || !globalThis.crypto?.subtle) throw new Error("this browser lacks required Worker or WebCrypto support");
   const timeout = setTimeout(() => activeLaunchController?.abort(), 30_000);
   let verified;
-  try { verified = await verifyAndLoad(origin, pin, signal); }
+  try { verified = await verifyAndLoad(origin, pin, signal, checkVersionFloor); }
   catch (error) {
     if (signal.aborted) throw new Error("release transfer interrupted or timed out; guest was not started");
     throw error;
   } finally { clearTimeout(timeout); }
-  const versionFloor = checkVersionFloor(verified.release);
+  const versionFloor = verified.versionFloor;
   document.querySelector("#cancel-launch").hidden = true;
   if (verified.networkOrigins.length > 0 &&
       !await requestNetworkConsent(verified.release.payload.app, verified.networkOrigins)) {

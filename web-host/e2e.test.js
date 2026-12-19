@@ -45,33 +45,44 @@ function networkGuest(apiOrigin) {
     body: JSON.stringify({ email: "phase3@example.test", password: "test-only-password" }),
   });
   const requestBytes = [...new TextEncoder().encode(request)];
-  const types = [6,
+  const uiJson = JSON.stringify({
+    abi: "mycelium.ui.v0",
+    title: "Phase 3 test fixture",
+    elements: [{ type: "text", text: "<img src=x onerror=window.myceliumXss=1>" }],
+  });
+  const uiBytes = [...new TextEncoder().encode(uiJson)];
+  const requestPointer = 64 + uiBytes.length;
+  const types = [7,
     0x60, 2, 0x7f, 0x7f, 1, 0x7f, // network_request: (ptr,len) -> i32
     0x60, 2, 0x7f, 0x7f, 0, // log: (ptr,len) -> ()
     0x60, 0, 1, 0x7f, // start: () -> i32
     0x60, 2, 0x7f, 0x7f, 0, // event: (ptr,len) -> ()
     0x60, 1, 0x7f, 1, 0x7f, // alloc: (len) -> ptr
     0x60, 2, 0x7f, 0x7f, 0, // dealloc: (ptr,len) -> ()
+    0x60, 2, 0x7f, 0x7f, 0, // ui_submit: (ptr,len) -> ()
   ];
-  const imports = [2,
+  const imports = [3,
     ...wasmName("mycelium_host_v0"), ...wasmName("network_request"), 0, 0,
     ...wasmName("mycelium_host_v0"), ...wasmName("log"), 0, 1,
+    ...wasmName("mycelium_host_v0"), ...wasmName("ui_submit"), 0, 6,
   ];
   const exports = [5,
     ...wasmName("memory"), 2, 0,
-    ...wasmName("mycelium_start"), 0, 2,
-    ...wasmName("mycelium_event"), 0, 3,
-    ...wasmName("mycelium_alloc"), 0, 4,
-    ...wasmName("mycelium_dealloc"), 0, 5,
+    ...wasmName("mycelium_start"), 0, 3,
+    ...wasmName("mycelium_event"), 0, 4,
+    ...wasmName("mycelium_alloc"), 0, 5,
+    ...wasmName("mycelium_dealloc"), 0, 6,
   ];
   const bodies = [
-    [0, 0x41, ...s32(64), 0x41, ...s32(requestBytes.length), 0x10, 0, 0x0b],
+    [0, 0x41, ...s32(64), 0x41, ...s32(uiBytes.length), 0x10, 2,
+      0x41, ...s32(requestPointer), 0x41, ...s32(requestBytes.length), 0x10, 0, 0x0b],
     [0, 0x20, 0, 0x20, 1, 0x10, 1, 0x0b],
     [0, 0x41, ...s32(256), 0x0b],
     [0, 0x0b],
   ];
   const code = [bodies.length, ...bodies.flatMap((body) => [...u32(body.length), ...body])];
-  const data = [1, 0, 0x41, ...s32(64), 0x0b, ...u32(requestBytes.length), ...requestBytes];
+  const dataBytes = [...uiBytes, ...requestBytes];
+  const data = [1, 0, 0x41, ...s32(64), 0x0b, ...u32(dataBytes.length), ...dataBytes];
   const wasm = new Uint8Array([
     0, 97, 115, 109, 1, 0, 0, 0,
     ...wasmSection(1, types),
@@ -330,6 +341,10 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     assert.equal(await page.evaluate(() => localStorage.getItem("mycelium.version-floor.v0:studio.phase3.demo")), "0.1.0",
       "a verified launch should persist the browser's best-effort version floor");
     await waitUntil(() => guestLogs.some((line) => line.includes("fixture-session-token")));
+    const injectionText = "<img src=x onerror=window.myceliumXss=1>";
+    await page.locator("#app-ui").getByText(injectionText, { exact: true }).waitFor();
+    assert.equal(await page.locator("#app-ui img").count(), 0, "guest markup must be rendered as text, never trusted HTML");
+    assert.equal(await page.evaluate(() => window.myceliumXss), undefined, "guest UI text must not execute script");
     // The response is logged only from the guest's mycelium_event callback.
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(backendRequests.length, 1);
@@ -350,12 +365,16 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await waitUntil(() => backendRequests.length === 2);
     assert.equal(await page.evaluate(() => localStorage.getItem("mycelium.version-floor.v0:studio.phase3.demo")), "0.2.0");
     releaseEnvelope = signedReleaseAt("0.1.0");
+    const staleTransferStart = publisherTransfers.length;
     const stalePage = await context.newPage();
     await stalePage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
     await stalePage.locator("#key-id").fill(keyId);
     await stalePage.locator("#launch").click();
     await stalePage.waitForFunction(() => document.querySelector("#status").textContent.includes("stale release rejected"));
     assert.equal(await stalePage.locator("#app").isVisible(), false);
+    assert.deepEqual(publisherTransfers.slice(staleTransferStart).map((transfer) => transfer.path).sort(),
+      ["/apps/demo/publisher.public.json", "/apps/demo/release.json"],
+      "a stale signed descriptor must be rejected before transferring its app artifact");
     assert.equal(backendRequests.length, 2, "a rolled-back signed version must not execute or call the backend");
     releaseEnvelope = signedReleaseAt("0.2.0");
 
@@ -432,7 +451,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     const measuredTransfers = publisherTransfers.slice(transferByteStart);
     const successfulArtifactFetches = measuredTransfers.filter((transfer) => transfer.path.endsWith("app.wasm")).length;
     assert.equal(successfulArtifactFetches, 3, "the initial, updated, and embedded launches each transfer the selected artifact; no persistent cache is reused");
-    assert.equal(measuredTransfers.length, 9, "three cold launches each transfer descriptor, key record, and artifact");
+    assert.equal(measuredTransfers.length, 11, "three cold launches transfer descriptor, key record, and artifact; the stale release stops after signed metadata");
     const transferredBytes = measuredTransfers.reduce((total, transfer) => total + transfer.size, 0);
     assert(transferredBytes > 0);
     console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; three cold launches fetched ${transferredBytes} publisher bytes; interruption, rollback, offline and 503 all failed closed; no artifact cache reused.`);
