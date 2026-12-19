@@ -7,13 +7,14 @@ Mycelium is being built as a protocol, developer toolchain, and compatible host 
 The Rust workspace currently provides:
 
 - `mycelium-core`: v0 release metadata, canonical payload hashing, Ed25519 signing and verification, artifact checks, static publisher pins, signed key-transition proofs, and local trust-state validation/advancement.
-- `mycelium` CLI: `init`, `keygen`, `build`, `verify`, `pin`, `fingerprint`, `transition`, `verify-transition`, `trust-state-init`, and `trust-state-advance` for existing projects and publisher trust workflows. It runs only a developer-configured build command; it does not generate app source. `verify` can check a signature and artifact against no pin, an independently trusted `--pin`, or `--state`. An unpinned check does not establish publisher identity; local trust state is not protected against tampering or rollback by this CLI and does not enforce release-version rollback.
+- `mycelium-trust-store`: a persistent OS credential-store backend for app trust state, using the open-source `keyring` project (macOS Keychain, Windows Credential Manager, and Linux Secret Service). It is not a hardware monotonic counter and cannot prevent rollback after credential-store reset/restore or compromise of the user's OS account.
+- `mycelium` CLI: `init`, `keygen`, `build`, `verify`, `pin`, `fingerprint`, `transition`, `verify-transition`, `trust-state-init`, `trust-state-advance`, `trust-store-init`, and `trust-store-advance` for existing projects and publisher trust workflows. It runs only a developer-configured build command; it does not generate app source. `verify` can check a signature and artifact against no pin, an independently trusted `--pin`, or a `--state` file. An unpinned check does not establish publisher identity; file trust state is not protected against tampering or rollback and release-version rollback is not enforced.
 - `mycelium-sdk` (Rust) and `sdk/c`: initial guest-side declarations and checked convenience wrappers for the proposed host ABI.
 - `mycelium-host`: an isolated Wasmi ABI v0 executor with module/import/export checks, fuel and resource limits, app-pin- or trust-state-bound startup, and a live guest session that accepts events without restarting the Wasm instance.
-- `mycelium-desktop-host`: an experimental native shell using the open-source egui/eframe toolkit. It loads a local release directory, checks its publisher key against a separately supplied pin or trust-state file, runs the live session, renders structured UI through trusted widgets, and displays bounded RGBA frames. Supplied trust-state files are not protected against local tampering or rollback.
+- `mycelium-desktop-host`: an experimental native shell using the open-source egui/eframe toolkit. It loads a local release directory, checks its publisher key against a separately supplied pin, trust-state file, or OS credential-store state, runs the live session, renders structured UI through trusted widgets, and displays bounded RGBA frames. File trust-state mode is not protected; OS credential-store mode is not rollback-proof against credential-store restore or OS-account compromise.
 - `docs/protocol`: initial release, ABI, publisher key-transition, and local trust-state proposals/schemas.
 
-This is **not yet a complete Mycelium product or production host**. The desktop host is local-file-only: remote discovery/transport, protected persistent trust state and rollback policy, network/storage capabilities, revocation/recovery, and app distribution are not implemented. Guest entrypoints run synchronously under fuel limits, which are not wall-clock deadlines; host UI event-rate policy remains a caller responsibility. CI runs the workspace suite, builds the Rust guest SDK for `wasm32-unknown-unknown`, and checks the C/C++ native wrappers. No sample app has been created; existing developer apps are not modified.
+This is **not yet a complete Mycelium product or production host**. The desktop host is local-file-only. OS credential-store-backed publisher trust state is now available, but it is not a hardware monotonic counter, release-version rollback is not enforced, and store reset/restore or OS-account compromise can roll trust back. Remote discovery/transport, network/storage capabilities, revocation/recovery, and app distribution are not implemented. Guest entrypoints run synchronously under fuel limits, which are not wall-clock deadlines; host UI event-rate policy remains a caller responsibility. CI runs the workspace suite, builds the Rust guest SDK for `wasm32-unknown-unknown`, and checks the C/C++ native wrappers. No sample app has been created; existing developer apps are not modified.
 
 ## Developer workflow (intended)
 
@@ -30,7 +31,17 @@ This is **not yet a complete Mycelium product or production host**. The desktop 
      --pin /path/to/independently-trusted-pin.json
    ```
 
-   To use key-transition state initialized from a trusted pin, replace `--pin` with `--state /path/to/trust-state.json`. The state file is caller-maintained and is not protected against local tampering or rollback; this is not a secure persistent trust store.
+   To use OS credential-store-backed trust state, initialize it once from a pin whose fingerprint was independently confirmed, then launch with `--os-trust-store` instead of `--pin`:
+
+   ```sh
+   mycelium trust-store-init --pin /path/to/independently-trusted-pin.json
+   cargo run -p mycelium-desktop-host -- \
+     --release dist/mycelium/release.json \
+     --key dist/mycelium/publisher.public.json \
+     --os-trust-store
+   ```
+
+   On key rotation, run `mycelium trust-store-advance --transition ... --previous-key ... --next-key ...` before launching the successor release. This uses the OS credential service, not a hardware monotonic counter; it cannot prevent rollback after store reset/restore or OS-account compromise. A `--state` file remains available for testing but is not protected.
 
 The current guest target is `wasm32-unknown-unknown` with ABI `mycelium.host.v0`. The ABI and compatible-host ecosystem are still under active development.
 

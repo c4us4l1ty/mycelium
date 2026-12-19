@@ -60,6 +60,7 @@ use mycelium_core::{
     verify_artifact, verify_pinned_release_artifact, verify_trust_state_release,
     PublisherPublicKey, PublisherTrustPin, PublisherTrustState, SignedRelease,
 };
+use mycelium_trust_store::{OsTrustStore, TrustStoreError};
 
 /// Verify the app-specific publisher pin and artifact, then start one live
 /// guest instance using default execution limits.
@@ -103,6 +104,30 @@ pub fn start_trust_state_session(
     verify_trust_state_release(release, state, trusted_key)?;
     verify_artifact(release, wasm)?;
     executor::start_verified_inner(wasm, ExecutionLimits::default(), None)
+}
+
+/// Load the app's trust state from the operating-system credential store,
+/// verify the release and artifact, then start a guest session.
+///
+/// The OS store is not a hardware monotonic counter and does not protect
+/// against same-user malware, administrator access, or credential-store
+/// restoration. Release-version rollback is not enforced by this API.
+pub fn start_os_trust_state_session(
+    release: &SignedRelease,
+    trusted_key: &PublisherPublicKey,
+    wasm: &[u8],
+) -> Result<GuestSession, ExecutionError> {
+    let store = OsTrustStore::default();
+    let state = store
+        .load(&release.payload.app.id)
+        .map_err(|error: TrustStoreError| ExecutionError::Setup(error.to_string()))?
+        .ok_or_else(|| {
+            ExecutionError::Setup(format!(
+                "no OS-backed trust state initialized for app `{}`",
+                release.payload.app.id
+            ))
+        })?;
+    start_trust_state_session(release, &state, trusted_key, wasm)
 }
 
 /// Verify `release` against `trusted_key` and its artifact bytes, then

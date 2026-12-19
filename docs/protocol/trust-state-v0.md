@@ -36,7 +36,28 @@ mycelium trust-state-advance \
   --out "$HOME/.config/mycelium/state/studio.delivery-client.v1.json"
 ```
 
-The CLI creates files exclusively with owner-only Unix permissions, refuses to overwrite the old file, checks that the transition is exactly the next sequence, and leaves installation of the new state to the operator. `mycelium verify --state <path>` checks release app identity, active key binding, signature, release hash, and artifact bytes. It does not enforce release-version rollback policy.
+The file-based CLI creates files exclusively with owner-only Unix permissions, refuses to overwrite the old file, checks that the transition is exactly the next sequence, and leaves installation of the new state to the operator. `mycelium verify --state <path>` checks release app identity, active key binding, signature, release hash, and artifact bytes. It does not enforce release-version rollback policy.
+
+## OS credential-store workflow
+
+The `mycelium-trust-store` crate uses the open-source `keyring` project to store the compact state in the platform credential service (macOS Keychain, Windows Credential Manager, or Linux Secret Service). Initialize only from an independently verified pin:
+
+```sh
+mycelium trust-store-init --pin /path/to/independently-trusted-pin.json
+```
+
+Advance after a signed key rotation:
+
+```sh
+mycelium trust-store-advance \
+  --transition key-transition.json \
+  --previous-key current.public.json \
+  --next-key successor.public.json
+```
+
+The desktop host can load this state using `--os-trust-store`. Linux requires an available Secret Service; access failures fail closed. Callers must serialize writes for each app because credential-store APIs do not provide a portable compare-and-swap operation. Concurrent initialization or rotation is unsupported.
+
+This OS credential-store backend is more resistant to casual tampering than an ordinary app data file, but is **not** a hardware monotonic counter and does not guarantee rollback resistance. Same-user malware, administrator/root access, credential-store deletion/reset/restore, or OS-account compromise can restore or replace trust. The trust state still does not track the last accepted release version, so release-version rollback is not prevented. These controls require a future design (for example, hardware-backed monotonic state or an independently checked transparency/ledger record) and platform-specific review.
 
 ## Host requirements and limits
 

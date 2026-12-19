@@ -1,0 +1,16 @@
+[package]
+name = "mycelium-trust-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+keyring.workspace = true
+mycelium-core = { path = "../mycelium-core" }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true

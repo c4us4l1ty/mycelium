@@ -13,7 +13,8 @@ use clap::Parser;
 use eframe::egui;
 use mycelium_core::{PublisherPublicKey, PublisherTrustPin, PublisherTrustState, SignedRelease};
 use mycelium_host::{
-    start_pinned_session, start_trust_state_session, ExecutionOutput, GuestSession, SubmittedFrame,
+    start_os_trust_state_session, start_pinned_session, start_trust_state_session, ExecutionOutput,
+    GuestSession, SubmittedFrame,
 };
 use serde_json::{json, Value};
 
@@ -30,13 +31,15 @@ struct Args {
     /// Signed release descriptor in a local release directory.
     #[arg(long)]
     release: PathBuf,
-    /// Independently trusted app/key pin record (mutually exclusive with --state).
-    #[arg(long, conflicts_with = "state")]
+    /// Independently trusted app/key pin record (mutually exclusive with other trust sources).
+    #[arg(long, conflicts_with_all = ["state", "os_trust_store"])]
     pin: Option<PathBuf>,
-    /// Caller-maintained app trust state (mutually exclusive with --pin).
-    /// This file is not protected against local tampering or rollback.
-    #[arg(long, conflicts_with = "pin")]
+    /// Caller-maintained app trust-state file (not protected against local tampering or rollback).
+    #[arg(long, conflicts_with_all = ["pin", "os_trust_store"])]
     state: Option<PathBuf>,
+    /// Load persistent app trust state from the OS credential store.
+    #[arg(long, conflicts_with_all = ["pin", "state"])]
+    os_trust_store: bool,
     /// Publisher public-key record matching the pin or trust state.
     #[arg(long)]
     key: PathBuf,
@@ -63,8 +66,8 @@ fn main() -> Result<()> {
         .map(|bytes| serde_json::from_slice::<PublisherTrustState>(&bytes))
         .transpose()
         .context("parsing publisher trust state")?;
-    if pin.is_none() && trust_state.is_none() {
-        bail!("provide either --pin or --state to establish app-specific trust");
+    if pin.is_none() && trust_state.is_none() && !args.os_trust_store {
+        bail!("provide exactly one of --pin, --state, or --os-trust-store");
     }
     let key: PublisherPublicKey =
         serde_json::from_slice(&read_bounded(&args.key, MAX_KEY_OR_PIN_BYTES)?)
@@ -90,6 +93,9 @@ fn main() -> Result<()> {
     } else if let Some(state) = &trust_state {
         start_trust_state_session(&release, state, &key, &wasm)
             .context("verifying trust-state release and starting guest")?
+    } else if args.os_trust_store {
+        start_os_trust_state_session(&release, &key, &wasm)
+            .context("loading OS-backed trust state, verifying release, and starting guest")?
     } else {
         unreachable!("exactly one trust source was required above")
     };
@@ -99,8 +105,10 @@ fn main() -> Result<()> {
     let app_version = release.payload.app.version.clone();
     let trust_description = if pin.is_some() {
         "independent app/key pin".to_string()
+    } else if args.os_trust_store {
+        "OS credential store; no hardware rollback counter".to_string()
     } else {
-        "local trust state; rollback protection unavailable".to_string()
+        "local trust-state file; rollback protection unavailable".to_string()
     };
 
     let app = DesktopHost::new(

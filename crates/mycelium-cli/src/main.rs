@@ -8,6 +8,7 @@ use mycelium_core::{
     PublisherTrustState, ReleasePayload, SignedKeyTransition, HOST_ABI, RELEASE_FORMAT,
     TRUST_PIN_FORMAT,
 };
+use mycelium_trust_store::OsTrustStore;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -62,6 +63,10 @@ enum Commands {
     TrustStateInit(TrustStateInitArgs),
     /// Advance to a new, non-overwriting trust-state file after verifying a transition.
     TrustStateAdvance(TrustStateAdvanceArgs),
+    /// Initialize app trust state in the operating-system credential store from a trusted pin.
+    TrustStoreInit(TrustStoreInitArgs),
+    /// Apply the next authorized key transition to the operating-system credential store.
+    TrustStoreAdvance(TrustStoreAdvanceArgs),
 }
 
 #[derive(Debug, Args)]
@@ -176,6 +181,23 @@ struct TrustStateAdvanceArgs {
     out: PathBuf,
 }
 
+#[derive(Debug, Args)]
+struct TrustStoreInitArgs {
+    /// Pin whose publisher fingerprint was verified through an independent channel.
+    #[arg(long)]
+    pin: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct TrustStoreAdvanceArgs {
+    #[arg(long)]
+    transition: PathBuf,
+    #[arg(long)]
+    previous_key: PathBuf,
+    #[arg(long)]
+    next_key: PathBuf,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectConfig {
@@ -208,6 +230,8 @@ fn main() -> Result<()> {
         Commands::VerifyTransition(args) => verify_transition(args),
         Commands::TrustStateInit(args) => trust_state_init(args),
         Commands::TrustStateAdvance(args) => trust_state_advance(args),
+        Commands::TrustStoreInit(args) => trust_store_init(args),
+        Commands::TrustStoreAdvance(args) => trust_store_advance(args),
     }
 }
 
@@ -536,6 +560,43 @@ fn trust_state_advance(args: TrustStateAdvanceArgs) -> Result<()> {
         args.out.display()
     );
     println!("Install it atomically in protected local storage; this command preserves the old state file.");
+    Ok(())
+}
+
+fn trust_store_init(args: TrustStoreInitArgs) -> Result<()> {
+    let pin: PublisherTrustPin =
+        serde_json::from_slice(&read_bounded(&args.pin, MAX_TRUST_PIN_BYTES)?)?;
+    let state = OsTrustStore::default()
+        .initialize(&pin)
+        .context("initializing OS-backed trust state")?;
+    println!(
+        "Initialized OS-backed trust state for {} at transition sequence 0",
+        state.app_id
+    );
+    println!(
+        "This relies on the platform credential store; it is not a hardware rollback counter."
+    );
+    Ok(())
+}
+
+fn trust_store_advance(args: TrustStoreAdvanceArgs) -> Result<()> {
+    let transition: SignedKeyTransition =
+        serde_json::from_slice(&read_bounded(&args.transition, MAX_KEY_TRANSITION_BYTES)?)?;
+    let previous_key = read_publisher_key(&args.previous_key)?;
+    let next_key = read_publisher_key(&args.next_key)?;
+    let state = OsTrustStore::default()
+        .advance(
+            &transition.payload.app_id,
+            &transition,
+            &previous_key,
+            &next_key,
+        )
+        .context("advancing OS-backed trust state")?;
+    println!(
+        "Advanced OS-backed trust state for {} to sequence {}",
+        state.app_id, state.sequence
+    );
+    println!("Concurrent trust-state advances must be serialized by the caller.");
     Ok(())
 }
 

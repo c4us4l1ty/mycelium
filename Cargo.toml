@@ -4,6 +4,7 @@ members = [
     "crates/mycelium-core",
     "crates/mycelium-cli",
     "crates/mycelium-host",
+    "crates/mycelium-trust-store",
     "crates/mycelium-desktop-host",
     "sdk/rust",
 ]
@@ -27,3 +28,4 @@ clap = { version = "4", features = ["derive"] }
 wasmparser = "0.224"
 url = "2"
 anyhow = "1"
+keyring = "4.2"
