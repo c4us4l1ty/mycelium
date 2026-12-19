@@ -8,10 +8,11 @@ The Rust workspace currently provides:
 
 - `mycelium-core`: v0 release metadata, canonical payload hashing, Ed25519 signing and verification, artifact checks, static publisher pins, signed key-transition proofs, and local trust-state validation/advancement.
 - `mycelium` CLI: `init`, `keygen`, `build`, `verify`, `pin`, `fingerprint`, `transition`, `verify-transition`, `trust-state-init`, and `trust-state-advance` for existing projects and publisher trust workflows. It runs only a developer-configured build command; it does not generate app source. `verify` can check a signature and artifact against no pin, an independently trusted `--pin`, or `--state`. An unpinned check does not establish publisher identity; local trust state is not protected against tampering or rollback by this CLI and does not enforce release-version rollback.
-- `mycelium-sdk` (Rust) and `sdk/c`: initial guest-side declarations for the proposed host ABI.
+- `mycelium-sdk` (Rust) and `sdk/c`: initial guest-side declarations and checked convenience wrappers for the proposed host ABI.
+- `mycelium-host`: an isolated Wasmi ABI v0 executor with module/import/export checks, fuel and resource limits, bounded event delivery, and native contract tests. It returns validated UI JSON/frame bytes as untrusted data; it does not render them.
 - `docs/protocol`: initial release, ABI, publisher key-transition, and local trust-state proposals/schemas.
 
-This is **not yet a complete Mycelium runtime or production system**. A compatible host/runtime and complete verify-to-execution path, ledger adapter, discovery and transport, network capability enforcement, revocation/recovery, protected host trust state, and end-to-end app integration remain unfinished. CI compiles the Rust guest SDK for `wasm32-unknown-unknown` and runs C/C++ native header syntax checks; C/C++ Wasm compilation and end-to-end host integration remain pending. No sample app has been created; the existing developer apps are not modified.
+This is **not yet a complete Mycelium product or production host**. The executor verifies a release against a caller-supplied key, but callers must separately enforce app-specific pinning and protected key-transition/rollback policy before execution. There is no integrated launcher or verify-to-execution workflow, renderer, ledger adapter, discovery/transport, network capability enforcement, revocation/recovery, or protected host trust store. End-to-end app integration and broader conformance testing remain unfinished. CI runs the workspace suite, builds the Rust guest SDK for `wasm32-unknown-unknown`, and checks the C/C++ native wrappers. No sample app has been created; existing developer apps are not modified.
 
 ## Developer workflow (intended)
 

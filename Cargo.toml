@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/mycelium-core",
     "crates/mycelium-cli",
+    "crates/mycelium-host",
     "sdk/rust",
 ]
 
