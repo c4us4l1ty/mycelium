@@ -2,10 +2,11 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use mycelium_core::{
-    artifact_sha256, sign_key_transition, sign_release, verify_artifact, verify_key_transition,
-    verify_pinned_release, verify_release, AppIdentity, ArtifactDescriptor, CapabilityRequest,
-    PublisherPublicKey, PublisherTrustPin, ReleasePayload, SignedKeyTransition, HOST_ABI,
-    RELEASE_FORMAT, TRUST_PIN_FORMAT,
+    advance_trust_state, artifact_sha256, sign_key_transition, sign_release, verify_artifact,
+    verify_key_transition, verify_pinned_release, verify_release, verify_trust_state_release,
+    AppIdentity, ArtifactDescriptor, CapabilityRequest, PublisherPublicKey, PublisherTrustPin,
+    PublisherTrustState, ReleasePayload, SignedKeyTransition, HOST_ABI, RELEASE_FORMAT,
+    TRUST_PIN_FORMAT,
 };
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ const MAX_PROJECT_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_RELEASE_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 const MAX_PUBLISHER_KEY_RECORD_BYTES: usize = 16 * 1024;
 const MAX_TRUST_PIN_BYTES: usize = 16 * 1024;
+const MAX_TRUST_STATE_BYTES: usize = 16 * 1024;
 const MAX_KEY_TRANSITION_BYTES: usize = 64 * 1024;
 const MAX_PRIVATE_KEY_BYTES: usize = 32;
 const MAX_WASM_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
@@ -56,6 +58,10 @@ enum Commands {
     Transition(TransitionArgs),
     /// Verify a transition against explicit current trust state and candidate keys.
     VerifyTransition(VerifyTransitionArgs),
+    /// Initialize sequence state from an independently trusted publisher pin.
+    TrustStateInit(TrustStateInitArgs),
+    /// Advance to a new, non-overwriting trust-state file after verifying a transition.
+    TrustStateAdvance(TrustStateAdvanceArgs),
 }
 
 #[derive(Debug, Args)]
@@ -93,8 +99,11 @@ struct VerifyArgs {
     #[arg(long)]
     key: PathBuf,
     /// Optional app/key binding from an independently trusted host pin file.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "state")]
     pin: Option<PathBuf>,
+    /// Optional active app/key binding and transition state from a protected trust store.
+    #[arg(long, conflicts_with = "pin")]
+    state: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -145,6 +154,28 @@ struct VerifyTransitionArgs {
     next_key: PathBuf,
 }
 
+#[derive(Debug, Args)]
+struct TrustStateInitArgs {
+    #[arg(long)]
+    pin: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct TrustStateAdvanceArgs {
+    #[arg(long)]
+    state: PathBuf,
+    #[arg(long)]
+    transition: PathBuf,
+    #[arg(long)]
+    previous_key: PathBuf,
+    #[arg(long)]
+    next_key: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectConfig {
@@ -175,6 +206,8 @@ fn main() -> Result<()> {
         Commands::Fingerprint(args) => fingerprint(args),
         Commands::Transition(args) => transition(args),
         Commands::VerifyTransition(args) => verify_transition(args),
+        Commands::TrustStateInit(args) => trust_state_init(args),
+        Commands::TrustStateAdvance(args) => trust_state_advance(args),
     }
 }
 
@@ -327,7 +360,19 @@ fn verify(args: VerifyArgs) -> Result<()> {
         .transpose()?
         .map(|bytes| serde_json::from_slice::<PublisherTrustPin>(&bytes))
         .transpose()?;
-    if let Some(pin) = &pin {
+    let state = args
+        .state
+        .as_ref()
+        .map(|path| read_bounded(path, MAX_TRUST_STATE_BYTES))
+        .transpose()?
+        .map(|bytes| serde_json::from_slice::<PublisherTrustState>(&bytes))
+        .transpose()?;
+    if pin.is_some() && state.is_some() {
+        bail!("choose either --pin or --state, not both");
+    }
+    if let Some(state) = &state {
+        verify_trust_state_release(&release, state, &public_key)?;
+    } else if let Some(pin) = &pin {
         verify_pinned_release(&release, pin, &public_key)?;
     } else {
         verify_release(&release, &public_key)?;
@@ -346,9 +391,15 @@ fn verify(args: VerifyArgs) -> Result<()> {
     println!("Release digest: {}", release.release_hash);
     if pin.is_some() {
         println!("The release matched the supplied app/key pin; trust in the pin's source remains external.");
+    } else if let Some(state) = &state {
+        println!(
+            "The release matched active trust state at transition sequence {}.",
+            state.sequence
+        );
+        println!("Release rollback policy is not checked by this command.");
     } else {
         println!(
-            "No app/key pin was supplied; publisher identity is not established by this command."
+            "No app/key pin or trust state was supplied; publisher identity is not established by this command."
         );
     }
     Ok(())
@@ -437,6 +488,54 @@ fn verify_transition(args: VerifyTransitionArgs) -> Result<()> {
         transition.payload.app_id, transition.payload.next_key_id, transition.payload.sequence
     );
     println!("Persist the new key and sequence atomically in protected trust state; this command does not update pins.");
+    Ok(())
+}
+
+fn trust_state_init(args: TrustStateInitArgs) -> Result<()> {
+    let pin_bytes = read_bounded(&args.pin, MAX_TRUST_PIN_BYTES)?;
+    let pin: PublisherTrustPin = serde_json::from_slice(&pin_bytes)?;
+    let state = PublisherTrustState::from_pin(&pin)?;
+    if let Some(parent) = args
+        .out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut bytes = serde_json::to_vec_pretty(&state)?;
+    bytes.push(b'\n');
+    write_new_file(&args.out, &bytes, 0o600).context("writing initial trust state")?;
+    println!("Initialized trust state for {} at sequence 0", state.app_id);
+    println!("Only initialize from a pin whose fingerprint you independently verified.");
+    Ok(())
+}
+
+fn trust_state_advance(args: TrustStateAdvanceArgs) -> Result<()> {
+    let state_bytes = read_bounded(&args.state, MAX_TRUST_STATE_BYTES)?;
+    let state: PublisherTrustState = serde_json::from_slice(&state_bytes)?;
+    state.validate()?;
+    let transition_bytes = read_bounded(&args.transition, MAX_KEY_TRANSITION_BYTES)?;
+    let transition: SignedKeyTransition = serde_json::from_slice(&transition_bytes)?;
+    let previous_key = read_publisher_key(&args.previous_key)?;
+    let next_key = read_publisher_key(&args.next_key)?;
+    let next_state = advance_trust_state(&state, &transition, &previous_key, &next_key)?;
+    if let Some(parent) = args
+        .out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut bytes = serde_json::to_vec_pretty(&next_state)?;
+    bytes.push(b'\n');
+    write_new_file(&args.out, &bytes, 0o600).context("writing advanced trust state")?;
+    println!(
+        "Wrote next trust state for {} at sequence {} to {}",
+        next_state.app_id,
+        next_state.sequence,
+        args.out.display()
+    );
+    println!("Install it atomically in protected local storage; this command preserves the old state file.");
     Ok(())
 }
 
@@ -1111,6 +1210,47 @@ mod tests {
             next_key: next_public_path.clone(),
         })
         .unwrap();
+
+        let pin_path = dir.join("pin.json");
+        let pin_record = PublisherTrustPin {
+            format: TRUST_PIN_FORMAT.into(),
+            app_id: "publisher.test".into(),
+            key_id: previous_public.key_id.clone(),
+        };
+        fs::write(&pin_path, serde_json::to_vec(&pin_record).unwrap()).unwrap();
+        let state_path = dir.join("trust-state-0.json");
+        trust_state_init(TrustStateInitArgs {
+            pin: pin_path,
+            out: state_path.clone(),
+        })
+        .unwrap();
+        let state0: PublisherTrustState =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(state0.sequence, 0);
+        let state1_path = dir.join("trust-state-1.json");
+        trust_state_advance(TrustStateAdvanceArgs {
+            state: state_path,
+            transition: transition_path.clone(),
+            previous_key: previous_public_path.clone(),
+            next_key: next_public_path.clone(),
+            out: state1_path.clone(),
+        })
+        .unwrap();
+        let state1: PublisherTrustState =
+            serde_json::from_slice(&fs::read(&state1_path).unwrap()).unwrap();
+        assert_eq!(state1.sequence, 1);
+        assert_eq!(state1.key_id, next_public.key_id);
+        let state2_path = dir.join("trust-state-2.json");
+        assert!(trust_state_advance(TrustStateAdvanceArgs {
+            state: state1_path,
+            transition: transition_path.clone(),
+            previous_key: previous_public_path.clone(),
+            next_key: next_public_path.clone(),
+            out: state2_path.clone(),
+        })
+        .is_err());
+        assert!(!state2_path.exists());
+
         assert!(verify_transition(VerifyTransitionArgs {
             transition: transition_path.clone(),
             app_id: "publisher.test".into(),
@@ -1199,6 +1339,98 @@ mod tests {
         assert!(validate_event_export_group(true, true, true).is_ok());
         assert!(validate_event_export_group(true, false, true).is_err());
         assert!(validate_event_export_group(false, true, false).is_err());
+    }
+
+    fn validate_wat_module(source: &str) -> Result<()> {
+        let wasm = wat::parse_str(source)?;
+        validate_guest_module(&wasm)
+    }
+
+    #[test]
+    fn accepts_minimal_abi_v0_module_and_allowed_host_imports() {
+        let minimal = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "mycelium_start") (result i32) i32.const 0))
+        "#;
+        validate_wat_module(minimal).unwrap();
+
+        let imports_and_events = r#"
+            (module
+              (import "mycelium_host_v0" "log" (func (param i32 i32)))
+              (import "mycelium_host_v0" "ui_submit" (func (param i32 i32)))
+              (import "mycelium_host_v0" "frame_submit"
+                (func (param i32 i32 i32 i32)))
+              (memory (export "memory") 1)
+              (func $event (param i32 i32))
+              (func $alloc (param i32) (result i32) i32.const 0)
+              (func $dealloc (param i32 i32))
+              (export "mycelium_event" (func $event))
+              (export "mycelium_alloc" (func $alloc))
+              (export "mycelium_dealloc" (func $dealloc))
+              (func (export "mycelium_start") (result i32) i32.const 0))
+        "#;
+        validate_wat_module(imports_and_events).unwrap();
+    }
+
+    #[test]
+    fn rejects_modules_outside_the_abi_v0_profile() {
+        let invalid_modules = [
+            (
+                "ambient non-Mycelium import",
+                r#"(module
+                    (import "wasi_snapshot_preview1" "fd_write"
+                      (func (param i32) (result i32)))
+                    (memory (export "memory") 1)
+                    (func (export "mycelium_start") (result i32) i32.const 0))"#,
+            ),
+            (
+                "wrong host import signature",
+                r#"(module
+                    (import "mycelium_host_v0" "log" (func (param i32)))
+                    (memory (export "memory") 1)
+                    (func (export "mycelium_start") (result i32) i32.const 0))"#,
+            ),
+            (
+                "module-level start function",
+                r#"(module
+                    (memory (export "memory") 1)
+                    (func $boot)
+                    (start $boot)
+                    (func (export "mycelium_start") (result i32) i32.const 0))"#,
+            ),
+            (
+                "unknown guest export",
+                r#"(module
+                    (memory (export "memory") 1)
+                    (func $helper)
+                    (export "helper" (func $helper))
+                    (func (export "mycelium_start") (result i32) i32.const 0))"#,
+            ),
+            (
+                "wrong startup signature",
+                r#"(module
+                    (memory (export "memory") 1)
+                    (func (export "mycelium_start")))"#,
+            ),
+            (
+                "partial event-delivery export group",
+                r#"(module
+                    (memory (export "memory") 1)
+                    (func (export "mycelium_event") (param i32 i32))
+                    (func (export "mycelium_start") (result i32) i32.const 0))"#,
+            ),
+            (
+                "multiple linear memories",
+                r#"(module
+                    (memory (export "memory") 1)
+                    (memory 1)
+                    (func (export "mycelium_start") (result i32) i32.const 0))"#,
+            ),
+        ];
+        for (case, module) in invalid_modules {
+            assert!(validate_wat_module(module).is_err(), "accepted {case}");
+        }
     }
 
     #[test]

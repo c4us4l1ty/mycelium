@@ -16,11 +16,11 @@ use mycelium_core::{
     ReleasePayload, SignedRelease, HOST_ABI, RELEASE_FORMAT,
 };
 use mycelium_host::{
-    execute_release, execute_release_with_events, ExecutionError, ExecutionLimits,
-    ExecutionOutput,
+    execute_release, execute_release_with_events, ExecutionError, ExecutionLimits, ExecutionOutput,
 };
 
-const VALID_EVENT: &str = r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"go"}"#;
+const VALID_EVENT: &str =
+    r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"go"}"#;
 
 /// Sign `wasm` as the `test.app` release and return the trusted key.
 fn signed(wasm: &[u8]) -> (SignedRelease, PublisherPublicKey) {
@@ -76,9 +76,12 @@ fn event_rejected_of(result: Result<ExecutionOutput, ExecutionError>) -> String 
 // ---------------------------------------------------------------------------
 
 #[test]
-fn nonzero_start_status_fails_and_discards_output() {
+fn nonzero_start_status_is_failure() {
     let err = run(STATUS42).expect_err("status 42 must fail");
-    assert!(matches!(err, ExecutionError::StartFailed { status: 42 }), "{err:?}");
+    assert!(
+        matches!(err, ExecutionError::StartFailed { status: 42 }),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -102,7 +105,10 @@ fn log_entries_are_collected() {
 #[test]
 fn log_out_of_bounds_pointer_is_rejected() {
     let message = violation_of(run(LOG_OOB));
-    assert!(message.contains("bounds") || message.contains("outside"), "{message}");
+    assert!(
+        message.contains("bounds") || message.contains("outside"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -114,14 +120,20 @@ fn log_negative_pointer_is_rejected() {
 #[test]
 fn log_invalid_utf8_is_rejected() {
     let message = violation_of(run(LOG_BAD_UTF8));
-    assert!(message.contains("UTF-8") || message.contains("utf"), "{message}");
+    assert!(
+        message.contains("UTF-8") || message.contains("utf"),
+        "{message}"
+    );
 }
 
 #[test]
 fn log_over_budget_is_rejected() {
     // Two-page guest logging 40,000 bytes: in bounds, over MAX_LOG_BYTES.
     let message = violation_of(run(LOG_TOO_BIG));
-    assert!(message.contains("8192") || message.contains("budget") || message.contains("exceeds"), "{message}");
+    assert!(
+        message.contains("8192") || message.contains("budget") || message.contains("exceeds"),
+        "{message}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -138,7 +150,10 @@ fn frame_with_too_small_stride_is_rejected() {
 fn frame_over_total_budget_is_rejected() {
     // 4096x4096, stride 16384 = 64 MiB, far over the 4 MiB frame budget.
     let message = violation_of(run(FRAME_TOTAL_OVER_BUDGET));
-    assert!(message.contains("byte limit") || message.contains("exceeds"), "{message}");
+    assert!(
+        message.contains("byte limit") || message.contains("exceeds"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -165,10 +180,7 @@ fn valid_frame_is_captured() {
 fn valid_ui_envelope_is_accepted() {
     let out = run(UI_OK).expect("ui ok");
     let ui = out.ui.expect("ui captured");
-    assert_eq!(
-        ui,
-        r#"{"abi":"mycelium.ui.v0","title":"T","elements":[]}"#
-    );
+    assert_eq!(ui, r#"{"abi":"mycelium.ui.v0","title":"T","elements":[]}"#);
 }
 
 #[test]
@@ -180,7 +192,10 @@ fn ui_with_invalid_element_is_rejected() {
 #[test]
 fn ui_with_duplicate_ids_is_rejected() {
     let message = violation_of(run(UI_DUPLICATE_IDS));
-    assert!(message.contains("duplicate") || message.contains("id"), "{message}");
+    assert!(
+        message.contains("duplicate") || message.contains("id"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -192,7 +207,10 @@ fn ui_with_wrong_abi_is_rejected() {
 #[test]
 fn ui_over_budget_is_rejected() {
     let message = violation_of(run(UI_TOO_BIG));
-    assert!(message.contains("16384") || message.contains("exceeds"), "{message}");
+    assert!(
+        message.contains("16384") || message.contains("exceeds"),
+        "{message}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -202,7 +220,10 @@ fn ui_over_budget_is_rejected() {
 #[test]
 fn module_level_start_section_is_rejected() {
     let err = run(WITH_START_SECTION).expect_err("start section");
-    assert!(matches!(err, ExecutionError::UnexpectedStartSection), "{err:?}");
+    assert!(
+        matches!(err, ExecutionError::UnexpectedStartSection),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -217,7 +238,10 @@ fn unknown_export_is_rejected() {
 #[test]
 fn missing_memory_definition_is_rejected() {
     let err = run(NO_MEMORY_EXPORT).expect_err("no memory");
-    assert!(matches!(err, ExecutionError::InvalidMemoryCount(0)), "{err:?}");
+    assert!(
+        matches!(err, ExecutionError::InvalidMemoryCount(0)),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -301,10 +325,7 @@ fn memory_over_budget_is_rejected_at_instantiation() {
     // Two-page memory with the default 64 MiB budget still fits; the
     // fixture declares a memory the store limiter refuses outright.
     let err = run(MEMORY_OVER_BUDGET).expect_err("big memory");
-    assert!(
-        matches!(err, ExecutionError::Instantiation(_)),
-        "{err:?}"
-    );
+    assert!(matches!(err, ExecutionError::Instantiation(_)), "{err:?}");
 }
 
 #[test]
@@ -326,8 +347,7 @@ fn valid_button_event_is_delivered_and_echoed() {
 
 #[test]
 fn events_without_delivery_group_are_unavailable() {
-    let err = run_with_events(STATUS0, &[VALID_EVENT])
-        .expect_err("no event group");
+    let err = run_with_events(STATUS0, &[VALID_EVENT]).expect_err("no event group");
     assert!(
         matches!(err, ExecutionError::EventDeliveryUnavailable),
         "{err:?}"
@@ -347,7 +367,10 @@ fn partial_event_group_is_rejected() {
 fn event_targeting_stale_id_is_rejected() {
     let stale = r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"nope"}"#;
     let message = event_rejected_of(run_with_events(EVENT_GROUP_FULL, &[stale]));
-    assert!(message.contains("nope") || message.contains("target"), "{message}");
+    assert!(
+        message.contains("nope") || message.contains("target"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -365,17 +388,22 @@ fn schema_invalid_event_is_rejected() {
 
 #[test]
 fn oversized_event_is_rejected() {
-    let mut padded = String::from(r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"go"} "#);
+    let mut padded =
+        String::from(r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"go"} "#);
     while padded.len() <= 16 * 1024 {
         padded.push(' ');
     }
     let message = event_rejected_of(run_with_events(EVENT_GROUP_FULL, &[padded.as_str()]));
-    assert!(message.contains("16384") || message.contains("exceeds"), "{message}");
+    assert!(
+        message.contains("16384") || message.contains("exceeds"),
+        "{message}"
+    );
 }
 
 #[test]
 fn event_with_unknown_field_is_rejected() {
-    let extra = r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"go","extra":true}"#;
+    let extra =
+        r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"go","extra":true}"#;
     let message = event_rejected_of(run_with_events(EVENT_GROUP_FULL, &[extra]));
     assert!(!message.is_empty());
 }
@@ -384,7 +412,10 @@ fn event_with_unknown_field_is_rejected() {
 fn event_count_over_budget_is_rejected() {
     let events = vec![VALID_EVENT; 65];
     let message = event_rejected_of(run_with_events(EVENT_GROUP_FULL, &events));
-    assert!(message.contains("65") || message.contains("budget"), "{message}");
+    assert!(
+        message.contains("65") || message.contains("budget"),
+        "{message}"
+    );
 }
 
 // ---------------------------------------------------------------------------

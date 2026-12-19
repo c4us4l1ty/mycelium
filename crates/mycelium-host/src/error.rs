@@ -57,7 +57,9 @@ pub enum ExecutionError {
 
     /// The event-delivery group is present but incomplete. `mycelium_event`,
     /// `mycelium_alloc`, and `mycelium_dealloc` are all-or-none.
-    #[error("event-delivery exports must be all of mycelium_event, mycelium_alloc, mycelium_dealloc")]
+    #[error(
+        "event-delivery exports must be all of mycelium_event, mycelium_alloc, mycelium_dealloc"
+    )]
     IncompleteEventExports,
 
     /// Events were requested for a module without the complete

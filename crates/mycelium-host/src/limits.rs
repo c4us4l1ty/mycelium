@@ -20,8 +20,10 @@ pub struct ExecutionLimits {
     /// enforced while instantiating and growing memory).
     pub max_memory_bytes: usize,
 
-    /// Maximum number of elements in any one table (the store also caps
-    /// the number of tables independently).
+    /// Maximum number of elements allowed in each individual Wasm table.
+    ///
+    /// This is enforced per table by the runtime resource limiter; multiple
+    /// tables may therefore have a larger aggregate element count.
     pub max_table_elements: usize,
 
     /// Maximum accepted frame width in pixels.
@@ -36,7 +38,10 @@ pub struct ExecutionLimits {
     /// Maximum number of `log` entries retained for one execution.
     pub max_log_entries: usize,
 
-    /// Maximum number of events delivered to one execution.
+    /// Maximum number of events delivered during one execution call.
+    ///
+    /// This is not a session-wide or rate limit; callers must enforce
+    /// any longer-lived event-rate policy separately.
     pub max_events: usize,
 }
 

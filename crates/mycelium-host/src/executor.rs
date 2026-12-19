@@ -14,12 +14,12 @@
 
 use mycelium_core::{
     verify_release_artifact, PublisherPublicKey, SignedRelease, EXPORT_ALLOC, EXPORT_DEALLOC,
-    EXPORT_EVENT, EXPORT_MEMORY, EXPORT_START, EXPORT_STOP, HOST_IMPORT_MODULE, IMPORT_FRAME_SUBMIT,
-    IMPORT_LOG, IMPORT_UI_SUBMIT,
+    EXPORT_EVENT, EXPORT_MEMORY, EXPORT_START, EXPORT_STOP, HOST_IMPORT_MODULE,
+    IMPORT_FRAME_SUBMIT, IMPORT_LOG, IMPORT_UI_SUBMIT,
 };
 use wasmi::{
     core::{TrapCode, ValType},
-    Config, Engine, EnforcedLimits, Extern, ExternType, FuncType, Linker, Module, Store,
+    Config, EnforcedLimits, Engine, Extern, ExternType, FuncType, Linker, Module, Store,
 };
 use wasmparser::{Parser, Payload};
 
@@ -69,9 +69,7 @@ fn check_imports(module: &Module) -> Result<(), ExecutionError> {
             });
         }
         let ExternType::Func(func_type) = import.ty() else {
-            return Err(ExecutionError::ImportSignatureMismatch {
-                name: name.into(),
-            });
+            return Err(ExecutionError::ImportSignatureMismatch { name: name.into() });
         };
         let expected_params: &[ValType] = match name {
             IMPORT_LOG | IMPORT_UI_SUBMIT => &[ValType::I32, ValType::I32],
@@ -84,9 +82,7 @@ fn check_imports(module: &Module) -> Result<(), ExecutionError> {
             }
         };
         if !sig_is(func_type, expected_params, &[]) {
-            return Err(ExecutionError::ImportSignatureMismatch {
-                name: name.into(),
-            });
+            return Err(ExecutionError::ImportSignatureMismatch { name: name.into() });
         }
     }
     Ok(())
@@ -114,40 +110,28 @@ fn check_exports(module: &Module) -> Result<bool, ExecutionError> {
             EXPORT_START => {
                 has_start = true;
                 let ExternType::Func(func_type) = export.ty() else {
-                    return Err(ExecutionError::ExportSignatureMismatch {
-                        name: EXPORT_START,
-                    });
+                    return Err(ExecutionError::ExportSignatureMismatch { name: EXPORT_START });
                 };
                 if !sig_is(func_type, &[], &[ValType::I32]) {
-                    return Err(ExecutionError::ExportSignatureMismatch {
-                        name: EXPORT_START,
-                    });
+                    return Err(ExecutionError::ExportSignatureMismatch { name: EXPORT_START });
                 }
             }
             EXPORT_EVENT => {
                 event_group += 1;
                 let ExternType::Func(func_type) = export.ty() else {
-                    return Err(ExecutionError::ExportSignatureMismatch {
-                        name: EXPORT_EVENT,
-                    });
+                    return Err(ExecutionError::ExportSignatureMismatch { name: EXPORT_EVENT });
                 };
                 if !sig_is(func_type, &[ValType::I32, ValType::I32], &[]) {
-                    return Err(ExecutionError::ExportSignatureMismatch {
-                        name: EXPORT_EVENT,
-                    });
+                    return Err(ExecutionError::ExportSignatureMismatch { name: EXPORT_EVENT });
                 }
             }
             EXPORT_ALLOC => {
                 event_group += 1;
                 let ExternType::Func(func_type) = export.ty() else {
-                    return Err(ExecutionError::ExportSignatureMismatch {
-                        name: EXPORT_ALLOC,
-                    });
+                    return Err(ExecutionError::ExportSignatureMismatch { name: EXPORT_ALLOC });
                 };
                 if !sig_is(func_type, &[ValType::I32], &[ValType::I32]) {
-                    return Err(ExecutionError::ExportSignatureMismatch {
-                        name: EXPORT_ALLOC,
-                    });
+                    return Err(ExecutionError::ExportSignatureMismatch { name: EXPORT_ALLOC });
                 }
             }
             EXPORT_DEALLOC => {
@@ -165,25 +149,21 @@ fn check_exports(module: &Module) -> Result<bool, ExecutionError> {
             }
             EXPORT_STOP => {
                 let ExternType::Func(func_type) = export.ty() else {
-                    return Err(ExecutionError::ExportSignatureMismatch {
-                        name: EXPORT_STOP,
-                    });
+                    return Err(ExecutionError::ExportSignatureMismatch { name: EXPORT_STOP });
                 };
                 if !sig_is(func_type, &[], &[]) {
-                    return Err(ExecutionError::ExportSignatureMismatch {
-                        name: EXPORT_STOP,
-                    });
+                    return Err(ExecutionError::ExportSignatureMismatch { name: EXPORT_STOP });
                 }
             }
             other => {
-                return Err(ExecutionError::UnknownExport {
-                    name: other.into(),
-                });
+                return Err(ExecutionError::UnknownExport { name: other.into() });
             }
         }
     }
     if !has_memory {
-        return Err(ExecutionError::MissingExport { name: EXPORT_MEMORY });
+        return Err(ExecutionError::MissingExport {
+            name: EXPORT_MEMORY,
+        });
     }
     if !has_start {
         return Err(ExecutionError::MissingExport { name: EXPORT_START });
@@ -223,7 +203,9 @@ fn expect_memory(
 ) -> Result<wasmi::Memory, ExecutionError> {
     match instance.get_export(store, EXPORT_MEMORY) {
         Some(Extern::Memory(memory)) => Ok(memory),
-        _ => Err(ExecutionError::MissingExport { name: EXPORT_MEMORY }),
+        _ => Err(ExecutionError::MissingExport {
+            name: EXPORT_MEMORY,
+        }),
     }
 }
 
@@ -370,7 +352,11 @@ pub(crate) fn execute_inner(
     // 9. Collect bounded output.
     let fuel_consumed = limits
         .max_fuel
-        .checked_sub(store.get_fuel().map_err(|error| ExecutionError::Setup(error.to_string()))?)
+        .checked_sub(
+            store
+                .get_fuel()
+                .map_err(|error| ExecutionError::Setup(error.to_string()))?,
+        )
         .unwrap_or(limits.max_fuel);
     let state = store.into_data();
     Ok(ExecutionOutput {

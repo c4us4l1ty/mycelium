@@ -7,13 +7,11 @@
 //! bytes are parsed or executed. The key must be independently trusted:
 //! this crate only proves that the bytes were produced by the holder of
 //! that key, not that the publisher (or the code) is benign. Callers are
-//! responsible for obtaining the key out-of-band and pinning it. The
-//! execution functions verify the supplied key's signature and artifact,
-//! but do not themselves check an app-specific
-//! [`mycelium_core::PublisherTrustPin`] or key-transition sequence. Callers
-//! that require app/key binding must use
-//! [`mycelium_core::verify_pinned_release_artifact`] before execution and
-//! enforce their rollback-sensitive trust state separately.
+//! responsible for obtaining the key out-of-band and pinning it. This
+//! executor does not itself bind the release to an app-specific pin or
+//! enforce key-transition sequence/rollback state. Before execution,
+//! callers must separately verify the release against the app's trusted
+//! pin or current trust state and apply a protected rollback policy.
 //!
 //! # Isolation
 //!

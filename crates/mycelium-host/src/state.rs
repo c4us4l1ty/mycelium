@@ -14,8 +14,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use wasmi::{core::HostError, Caller, Extern, StoreLimits, StoreLimitsBuilder};
 use wasmi::AsContext;
+use wasmi::{core::HostError, Caller, Extern, StoreLimits, StoreLimitsBuilder};
 
 use crate::limits::ExecutionLimits;
 use crate::output::SubmittedFrame;
@@ -95,9 +95,7 @@ fn guest_range<'a>(
     };
     let data = memory.data(caller.as_context());
     if ptr < 0 {
-        return Err(violation(format!(
-            "negative memory pointer {ptr} rejected"
-        )));
+        return Err(violation(format!("negative memory pointer {ptr} rejected")));
     }
     if len < 0 {
         return Err(violation(format!("negative length {len} rejected")));
@@ -170,8 +168,7 @@ pub(crate) fn host_ui_submit(
             .map_err(|error| violation(format!("ui payload is not valid UTF-8: {error}")))?
             .to_string()
     };
-    let (document, controls) =
-        schema::parse_and_validate_ui(&payload).map_err(violation)?;
+    let (document, controls) = schema::parse_and_validate_ui(&payload).map_err(violation)?;
     let state = caller.data_mut();
     state.ui = Some(document);
     state.controls = controls;
@@ -234,8 +231,8 @@ pub(crate) fn host_frame_submit(
             limits.max_frame_bytes
         )));
     }
-    let total_usize = usize::try_from(total_bytes)
-        .map_err(|_| violation("frame size does not fit this host"))?;
+    let total_usize =
+        usize::try_from(total_bytes).map_err(|_| violation("frame size does not fit this host"))?;
     let len = i32::try_from(total_usize)
         .map_err(|_| violation("frame size exceeds the addressable range"))?;
     let rgba = guest_range(&caller, ptr, len)?.to_vec();

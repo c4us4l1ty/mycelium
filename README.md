@@ -4,14 +4,15 @@ Mycelium is being built as a protocol, developer toolchain, and compatible host 
 
 ## Current implementation slice
 
-This branch begins the Rust core:
+The Rust workspace currently provides:
 
-- `mycelium-core`: v0 release metadata, canonical payload hashing, Ed25519 signing and verification, publisher-key identity, and strict validation.
-- `mycelium` CLI: `init`, `keygen`, `build`, `verify`, `pin`, `fingerprint`, `transition`, and `verify-transition` for existing projects and publisher trust workflows. It runs only a developer-configured build command; it does not generate app source. `verify` checks the signature and artifact bytes; optional `--pin` binds the app ID to a key ID. `pin` requires an independently confirmed fingerprint and never overwrites an existing pin. Neither command establishes trust in a key or pin's source on its own.
-- `mycelium-sdk` (Rust) and `sdk/c`: initial guest-side declarations for the proposed host ABI.
-- `docs/protocol`: initial release and ABI proposals.
+- `mycelium-core`: v0 release metadata, canonical payload hashing, Ed25519 signing and verification, artifact checks, static publisher pins, signed key-transition proofs, and local trust-state validation/advancement.
+- `mycelium` CLI: `init`, `keygen`, `build`, `verify`, `pin`, `fingerprint`, `transition`, `verify-transition`, `trust-state-init`, and `trust-state-advance` for existing projects and publisher trust workflows. It runs only a developer-configured build command; it does not generate app source. `verify` can check a signature and artifact against no pin, an independently trusted `--pin`, or `--state`. An unpinned check does not establish publisher identity; local trust state is not protected against tampering or rollback by this CLI and does not enforce release-version rollback.
+- `mycelium-sdk` (Rust) and `sdk/c`: initial guest-side declarations and checked convenience wrappers for the proposed host ABI.
+- `mycelium-host`: an isolated Wasmi ABI v0 executor with module/import/export checks, fuel and resource limits, bounded event delivery, and native contract tests. It returns validated UI JSON/frame bytes as untrusted data; it does not render them.
+- `docs/protocol`: initial release, ABI, publisher key-transition, and local trust-state proposals/schemas.
 
-This is **not yet a complete Mycelium runtime or production system**. A native/browser host, ledger adapter, discovery, network capability implementation, publisher-key lifecycle, and integration with existing apps remain to be built. CI has compiled the Rust guest SDK for `wasm32-unknown-unknown`; the C/C++ header has only had a native syntax-only check, so C/C++ Wasm compilation and end-to-end integration remain pending. No sample app has been created; the existing developer apps are not modified.
+This is **not yet a complete Mycelium product or production host**. The executor verifies a release against a caller-supplied key, but callers must separately enforce app-specific pinning and protected key-transition/rollback policy before execution. There is no integrated launcher or verify-to-execution workflow, renderer, ledger adapter, discovery/transport, network capability enforcement, revocation/recovery, or protected host trust store. End-to-end app integration and broader conformance testing remain unfinished. CI runs the workspace suite, builds the Rust guest SDK for `wasm32-unknown-unknown`, and checks the C/C++ native wrappers. No sample app has been created; existing developer apps are not modified.
 
 ## Developer workflow (intended)
 

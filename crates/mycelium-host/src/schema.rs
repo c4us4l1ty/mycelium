@@ -15,17 +15,20 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Deserializer};
 
-use mycelium_core::{MAX_UI_ELEMENTS, MAX_UI_JSON_BYTES, MAX_EVENT_JSON_BYTES};
+use mycelium_core::{MAX_EVENT_JSON_BYTES, MAX_UI_ELEMENTS, MAX_UI_JSON_BYTES};
 
-/// Deserialize a present optional-schema field as its value type rather than
-/// `Option<T>`, so JSON `null` is rejected while an omitted field still uses
-/// the `#[serde(default)]` value of `None`.
-fn deserialize_non_null_optional<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+fn deserialize_non_null_option_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,
-    T: Deserialize<'de>,
 {
-    T::deserialize(deserializer).map(Some)
+    String::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_non_null_option_u32<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    u32::deserialize(deserializer).map(Some)
 }
 
 /// Required `abi` value of a UI envelope (`ui-v0.schema.json`).
@@ -58,13 +61,13 @@ pub(crate) enum UiElement {
         label: String,
         #[serde(default)]
         input_type: InputType,
-        #[serde(default, deserialize_with = "deserialize_non_null_optional")]
+        #[serde(default, deserialize_with = "deserialize_non_null_option_string")]
         value: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_non_null_optional")]
+        #[serde(default, deserialize_with = "deserialize_non_null_option_string")]
         placeholder: Option<String>,
         #[serde(default)]
         required: bool,
-        #[serde(default, deserialize_with = "deserialize_non_null_optional")]
+        #[serde(default, deserialize_with = "deserialize_non_null_option_u32")]
         max_length: Option<u32>,
     },
 }
@@ -168,8 +171,7 @@ fn id_is_valid(id: &str) -> bool {
     }
     let mut chars = id.chars();
     let first = chars.next().expect("length checked above");
-    first.is_ascii_alphabetic()
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    first.is_ascii_alphabetic() && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn chars_in_range(s: &str, min: usize, max: usize) -> bool {
@@ -216,15 +218,27 @@ pub(crate) fn validate_ui(
                     return Err(field_err("text", "must be at most 4096 characters"));
                 }
             }
-            UiElement::Button { id, label, disabled } => {
+            UiElement::Button {
+                id,
+                label,
+                disabled,
+            } => {
                 if !id_is_valid(id) {
-                    return Err(field_err("id", "must match ^[A-Za-z][A-Za-z0-9_-]*$ (1-64 chars)"));
+                    return Err(field_err(
+                        "id",
+                        "must match ^[A-Za-z][A-Za-z0-9_-]*$ (1-64 chars)",
+                    ));
                 }
                 if !chars_in_range(label, 1, 256) {
                     return Err(field_err("label", "must be 1-256 characters"));
                 }
                 if controls
-                    .insert(id.clone(), Control::Button { disabled: *disabled })
+                    .insert(
+                        id.clone(),
+                        Control::Button {
+                            disabled: *disabled,
+                        },
+                    )
                     .is_some()
                 {
                     return Err(format!("duplicate element id `{id}`"));
@@ -240,7 +254,10 @@ pub(crate) fn validate_ui(
                 max_length,
             } => {
                 if !id_is_valid(id) {
-                    return Err(field_err("id", "must match ^[A-Za-z][A-Za-z0-9_-]*$ (1-64 chars)"));
+                    return Err(field_err(
+                        "id",
+                        "must match ^[A-Za-z][A-Za-z0-9_-]*$ (1-64 chars)",
+                    ));
                 }
                 if !chars_in_range(label, 1, 256) {
                     return Err(field_err("label", "must be 1-256 characters"));
@@ -271,7 +288,10 @@ pub(crate) fn validate_ui(
 
 /// Validate a parsed event against `event-v0.schema.json` and resolve
 /// its target (if any) against the current UI control map.
-pub(crate) fn validate_event(event: &GuestEvent, controls: &HashMap<String, Control>) -> Result<(), String> {
+pub(crate) fn validate_event(
+    event: &GuestEvent,
+    controls: &HashMap<String, Control>,
+) -> Result<(), String> {
     let abi = match event {
         GuestEvent::ButtonActivate { abi, .. }
         | GuestEvent::InputChange { abi, .. }
@@ -294,12 +314,14 @@ pub(crate) fn validate_event(event: &GuestEvent, controls: &HashMap<String, Cont
                     Err(format!("button `{target_id}` is disabled"))
                 }
                 Some(Control::Button { disabled: false }) => Ok(()),
-                Some(Control::Input) => Err(format!(
-                    "target `{target_id}` is an input, not a button"
-                )),
+                Some(Control::Input) => {
+                    Err(format!("target `{target_id}` is an input, not a button"))
+                }
             }
         }
-        GuestEvent::InputChange { target_id, value, .. } => {
+        GuestEvent::InputChange {
+            target_id, value, ..
+        } => {
             if !id_is_valid(target_id) {
                 return Err(field_err("target_id", "invalid control id"));
             }
@@ -309,12 +331,14 @@ pub(crate) fn validate_event(event: &GuestEvent, controls: &HashMap<String, Cont
             match controls.get(target_id) {
                 None => Err(format!("stale target id `{target_id}`")),
                 Some(Control::Input) => Ok(()),
-                Some(Control::Button { .. }) => Err(format!(
-                    "target `{target_id}` is a button, not an input"
-                )),
+                Some(Control::Button { .. }) => {
+                    Err(format!("target `{target_id}` is a button, not an input"))
+                }
             }
         }
-        GuestEvent::Pointer { button, buttons, .. } => {
+        GuestEvent::Pointer {
+            button, buttons, ..
+        } => {
             if !(-1..=4).contains(button) {
                 return Err(field_err("button", "must be between -1 and 4"));
             }
@@ -340,7 +364,9 @@ pub(crate) fn validate_event(event: &GuestEvent, controls: &HashMap<String, Cont
 }
 
 /// Convenience: parse + validate a UI document in one step.
-pub(crate) fn parse_and_validate_ui(json: &str) -> Result<(String, HashMap<String, Control>), String> {
+pub(crate) fn parse_and_validate_ui(
+    json: &str,
+) -> Result<(String, HashMap<String, Control>), String> {
     if json.len() > MAX_UI_JSON_BYTES {
         return Err(format!(
             "UI document of {} bytes exceeds the {} byte limit",
@@ -375,20 +401,20 @@ mod tests {
     use super::parse_and_validate_ui;
 
     #[test]
-    fn omitted_optional_input_fields_are_accepted() {
-        let json = r#"{"abi":"mycelium.ui.v0","title":"T","elements":[{"type":"input","id":"email","label":"Email"}]}"#;
+    fn optional_input_fields_may_be_omitted() {
+        let json = r#"{"abi":"mycelium.ui.v0","title":"Form","elements":[{"type":"input","id":"name","label":"Name"}]}"#;
         assert!(parse_and_validate_ui(json).is_ok());
     }
 
     #[test]
-    fn null_optional_input_fields_are_rejected() {
+    fn optional_input_fields_reject_null() {
         for field in ["value", "placeholder", "max_length"] {
             let json = format!(
-                r#"{{"abi":"mycelium.ui.v0","title":"T","elements":[{{"type":"input","id":"email","label":"Email","{field}":null}}]}}"#
+                r#"{{"abi":"mycelium.ui.v0","title":"Form","elements":[{{"type":"input","id":"name","label":"Name","{field}":null}}]}}"#
             );
             assert!(
                 parse_and_validate_ui(&json).is_err(),
-                "null {field} must not be treated as an omitted property"
+                "field {field} must reject null"
             );
         }
     }

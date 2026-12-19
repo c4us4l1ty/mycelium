@@ -24,10 +24,14 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build -p mycelium-sdk --target wasm32-unknown-unknown
       - run: cargo clippy --workspace --all-targets
-      - name: Check C and C++ guest header syntax
+      - name: Check C and C++ guest header helpers
         run: |
           printf '#include "sdk/c/include/mycelium/host.h"\nint main(void) { return 0; }\n' | cc -x c -fsyntax-only -
           printf '#include "sdk/c/include/mycelium/host.h"\nint main() { return 0; }\n' | c++ -x c++ -fsyntax-only -
+          cc -std=c11 -Wall -Wextra -Werror -Isdk/c/include sdk/c/tests/host_helpers.c -o /tmp/mycelium-c-sdk-test
+          /tmp/mycelium-c-sdk-test
+          c++ -std=c++17 -Wall -Wextra -Werror -x c++ -Isdk/c/include sdk/c/tests/host_helpers.c -o /tmp/mycelium-cpp-sdk-test
+          /tmp/mycelium-cpp-sdk-test
       - name: Validate protocol JSON Schemas
         run: |
           for schema in docs/protocol/schema/*.schema.json; do

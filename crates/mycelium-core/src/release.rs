@@ -7,6 +7,7 @@ pub const RELEASE_FORMAT: &str = "mycelium.release.v0";
 pub const HOST_ABI: &str = "mycelium.host.v0";
 pub const PUBLISHER_KEY_FORMAT: &str = "mycelium.publisher-key.v0";
 pub const TRUST_PIN_FORMAT: &str = "mycelium.trust-pin.v0";
+pub const TRUST_STATE_FORMAT: &str = "mycelium.trust-state.v0";
 pub const KEY_TRANSITION_FORMAT: &str = "mycelium.key-transition.v0";
 pub const MAX_KEY_TRANSITION_SEQUENCE: u64 = 9_007_199_254_740_991;
 const KEY_TRANSITION_DOMAIN: &[u8] = b"mycelium.key-transition.v0\0";
@@ -87,6 +88,18 @@ pub struct PublisherTrustPin {
     pub key_id: String,
 }
 
+/// Local accepted publisher identity and last applied key-transition sequence.
+/// Protect and update this state atomically; it is not self-authenticating.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublisherTrustState {
+    pub format: String,
+    pub app_id: String,
+    pub key_id: String,
+    /// Zero after pin bootstrap; incremented once per accepted key transition.
+    pub sequence: u64,
+}
+
 /// A publisher-authorized transition from one signing key to its successor.
 /// `sequence` must be checked against monotonic state stored by the verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +135,8 @@ pub enum ReleaseError {
     AppIdentityMismatch,
     #[error("trust pin format or key identity is invalid")]
     InvalidTrustPin,
+    #[error("trust state format, app identity, key identity, or sequence is invalid")]
+    InvalidTrustState,
     #[error("release hash does not match the canonical payload")]
     ReleaseHashMismatch,
     #[error("signature is not valid for this payload")]
@@ -222,6 +237,30 @@ impl PublisherTrustPin {
             return Err(ReleaseError::InvalidTrustPin);
         }
         validate_app_id(&self.app_id)
+    }
+}
+
+impl PublisherTrustState {
+    /// Initialize monotonic transition state from an independently established pin.
+    pub fn from_pin(pin: &PublisherTrustPin) -> Result<Self, ReleaseError> {
+        pin.validate()?;
+        Ok(Self {
+            format: TRUST_STATE_FORMAT.into(),
+            app_id: pin.app_id.clone(),
+            key_id: pin.key_id.clone(),
+            sequence: 0,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), ReleaseError> {
+        if self.format != TRUST_STATE_FORMAT
+            || !is_lowercase_hex(&self.key_id, 64)
+            || self.sequence > MAX_KEY_TRANSITION_SEQUENCE
+            || validate_app_id(&self.app_id).is_err()
+        {
+            return Err(ReleaseError::InvalidTrustState);
+        }
+        Ok(())
     }
 }
 
@@ -409,6 +448,58 @@ pub fn verify_key_transition(
         .to_verifying_key()?
         .verify(&signing_bytes, &Signature::from_bytes(&signature_bytes))
         .map_err(|_| ReleaseError::InvalidSignature)
+}
+
+/// Validate and apply exactly the next authorized key transition to a trust-state value.
+/// Persist the returned state atomically in a protected store; this function itself
+/// does not provide storage, anti-rollback hardware, or concurrent-update protection.
+pub fn advance_trust_state(
+    state: &PublisherTrustState,
+    transition: &SignedKeyTransition,
+    previous_key: &PublisherPublicKey,
+    next_key: &PublisherPublicKey,
+) -> Result<PublisherTrustState, ReleaseError> {
+    state.validate()?;
+    if state.key_id != previous_key.key_id {
+        return Err(ReleaseError::KeyTransitionKeyMismatch);
+    }
+    let expected_sequence = state
+        .sequence
+        .checked_add(1)
+        .ok_or(ReleaseError::KeyTransitionSequenceMismatch)?;
+    if expected_sequence > MAX_KEY_TRANSITION_SEQUENCE {
+        return Err(ReleaseError::KeyTransitionSequenceMismatch);
+    }
+    verify_key_transition(
+        transition,
+        &state.app_id,
+        expected_sequence,
+        previous_key,
+        next_key,
+    )?;
+    Ok(PublisherTrustState {
+        format: TRUST_STATE_FORMAT.into(),
+        app_id: state.app_id.clone(),
+        key_id: next_key.key_id.clone(),
+        sequence: expected_sequence,
+    })
+}
+
+/// Verify a release using the active publisher identity in local trust state.
+/// This checks publisher authenticity, not release rollback policy.
+pub fn verify_trust_state_release(
+    release: &SignedRelease,
+    state: &PublisherTrustState,
+    trusted_key: &PublisherPublicKey,
+) -> Result<(), ReleaseError> {
+    state.validate()?;
+    if release.payload.app.id != state.app_id {
+        return Err(ReleaseError::AppIdentityMismatch);
+    }
+    if state.key_id != trusted_key.key_id || state.key_id != release.signature.key_id {
+        return Err(ReleaseError::KeyIdMismatch);
+    }
+    verify_release(release, trusted_key)
 }
 
 /// Verify the bytes referenced by an already parsed release descriptor.
@@ -726,6 +817,43 @@ mod tests {
             Err(ReleaseError::InvalidSignature)
         ));
         assert!(sign_key_transition("studio.delivery-client", 0, &current_signing, &next).is_err());
+    }
+
+    #[test]
+    fn trust_state_advances_exactly_once_and_authenticates_active_key() {
+        let current_signing = SigningKey::from_bytes(&[61u8; 32]);
+        let next_signing = SigningKey::from_bytes(&[62u8; 32]);
+        let current = PublisherPublicKey::from_verifying_key(&current_signing.verifying_key());
+        let next = PublisherPublicKey::from_verifying_key(&next_signing.verifying_key());
+        let pin = PublisherTrustPin {
+            format: TRUST_PIN_FORMAT.into(),
+            app_id: "studio.delivery-client".into(),
+            key_id: current.key_id.clone(),
+        };
+        let initial_state = PublisherTrustState::from_pin(&pin).unwrap();
+        assert_eq!(initial_state.sequence, 0);
+        let transition = sign_key_transition(&pin.app_id, 1, &current_signing, &next).unwrap();
+        let advanced = advance_trust_state(&initial_state, &transition, &current, &next).unwrap();
+        assert_eq!(advanced.sequence, 1);
+        assert_eq!(advanced.key_id, next.key_id);
+        assert!(matches!(
+            advance_trust_state(&advanced, &transition, &current, &next),
+            Err(ReleaseError::KeyTransitionKeyMismatch)
+                | Err(ReleaseError::KeyTransitionSequenceMismatch)
+        ));
+
+        let mut release_payload = payload();
+        release_payload.app.id = pin.app_id.clone();
+        let (release, _) = sign_release(release_payload, &next_signing).unwrap();
+        verify_trust_state_release(&release, &advanced, &next).unwrap();
+        assert!(verify_trust_state_release(&release, &advanced, &current).is_err());
+
+        let mut malformed_state = advanced;
+        malformed_state.key_id = "bad-key-id".into();
+        assert!(matches!(
+            malformed_state.validate(),
+            Err(ReleaseError::InvalidTrustState)
+        ));
     }
 
     #[test]
