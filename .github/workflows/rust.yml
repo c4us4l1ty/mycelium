@@ -26,6 +26,7 @@ jobs:
         run: |
           fixture_wasm="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"
           test -n "$fixture_wasm"
+          fixture_wasm="$(realpath "$fixture_wasm")"
           MYCELIUM_RUST_FIXTURE_WASM="$fixture_wasm" cargo test --workspace
       - run: cargo build -p mycelium-sdk --target wasm32-unknown-unknown
       - run: cargo clippy --workspace --all-targets
@@ -57,6 +58,7 @@ jobs:
           cargo build -p mycelium-rust-guest-fixture --target wasm32-unknown-unknown
           fixture_wasm="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"
           test -n "$fixture_wasm"
+          fixture_wasm="$(realpath "$fixture_wasm")"
           set +e
           MYCELIUM_RUST_FIXTURE_WASM="$fixture_wasm" cargo test --workspace > /tmp/msrv-test.log 2>&1
           status=$?
