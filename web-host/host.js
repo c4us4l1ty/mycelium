@@ -530,7 +530,14 @@ function requestNetworkConsent(app, origins) {
   }));
   dialog.returnValue = "deny";
   return new Promise((resolve) => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue === "allow"), { once: true });
+    dialog.addEventListener("close", () => {
+      const granted = dialog.returnValue === "allow";
+      // This prompt opens after asynchronous descriptor/key fetches, so the
+      // browser's implicit dialog focus restoration may target <body>. Restore
+      // keyboard focus deliberately to the launch control on either decision.
+      document.querySelector("#launch")?.focus();
+      resolve(granted);
+    }, { once: true });
     dialog.showModal();
   });
 }
