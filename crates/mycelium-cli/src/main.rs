@@ -48,6 +48,8 @@ enum Commands {
     Keygen(KeygenArgs),
     /// Run the configured project build and produce a signed release directory.
     Build(BuildArgs),
+    /// Launch an existing local release through the experimental native host.
+    Run(RunArgs),
     /// Verify a signature, supplied publisher key, optional pin, and artifact.
     /// Trust in the key or pin source must be established separately.
     Verify(VerifyArgs),
@@ -95,6 +97,28 @@ struct BuildArgs {
     out: PathBuf,
     #[arg(long)]
     key: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Existing local signed release descriptor.
+    #[arg(long)]
+    release: PathBuf,
+    /// Publisher public-key record expected by the supplied trust source.
+    #[arg(long)]
+    key: PathBuf,
+    /// Explicit path to the experimental native host executable.
+    #[arg(long)]
+    host_binary: PathBuf,
+    /// Independently verified app/key pin.
+    #[arg(long, conflicts_with_all = ["state", "os_trust_store"])]
+    pin: Option<PathBuf>,
+    /// Caller-maintained trust-state file (not protected against local tampering or rollback).
+    #[arg(long, conflicts_with_all = ["pin", "os_trust_store"])]
+    state: Option<PathBuf>,
+    /// Use trust state stored in the OS credential service.
+    #[arg(long, conflicts_with_all = ["pin", "state"])]
+    os_trust_store: bool,
 }
 
 #[derive(Debug, Args)]
@@ -223,6 +247,7 @@ fn main() -> Result<()> {
         Commands::Init(args) => init(args),
         Commands::Keygen(args) => keygen(args),
         Commands::Build(args) => build(args),
+        Commands::Run(args) => run(args),
         Commands::Verify(args) => verify(args),
         Commands::Pin(args) => pin(args),
         Commands::Fingerprint(args) => fingerprint(args),
@@ -370,6 +395,46 @@ fn build(args: BuildArgs) -> Result<()> {
         "Publish this directory at a developer-controlled origin; the host loads it when launched."
     );
     Ok(())
+}
+
+fn run(args: RunArgs) -> Result<()> {
+    let mut command = build_host_command(&args)?;
+    let status = command
+        .status()
+        .with_context(|| format!("starting native host {}", args.host_binary.display()))?;
+    if !status.success() {
+        bail!("native host exited with {status}");
+    }
+    Ok(())
+}
+
+fn build_host_command(args: &RunArgs) -> Result<Command> {
+    let trust_sources = [
+        args.pin.is_some(),
+        args.state.is_some(),
+        args.os_trust_store,
+    ]
+    .into_iter()
+    .filter(|provided| *provided)
+    .count();
+    if trust_sources != 1 {
+        bail!("provide exactly one of --pin, --state, or --os-trust-store");
+    }
+
+    let mut command = Command::new(&args.host_binary);
+    command
+        .arg("--release")
+        .arg(&args.release)
+        .arg("--key")
+        .arg(&args.key);
+    if let Some(pin) = &args.pin {
+        command.arg("--pin").arg(pin);
+    } else if let Some(state) = &args.state {
+        command.arg("--state").arg(state);
+    } else {
+        command.arg("--os-trust-store");
+    }
+    Ok(command)
 }
 
 fn verify(args: VerifyArgs) -> Result<()> {
@@ -1020,6 +1085,85 @@ fn publish_release_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_args(pin: Option<PathBuf>, state: Option<PathBuf>, os_trust_store: bool) -> RunArgs {
+        RunArgs {
+            release: "release dir/release.json".into(),
+            key: "keys/publisher key.json".into(),
+            host_binary: "bin/mycelium-desktop-host".into(),
+            pin,
+            state,
+            os_trust_store,
+        }
+    }
+
+    #[test]
+    fn run_requires_exactly_one_trust_source() {
+        assert!(build_host_command(&run_args(None, None, false)).is_err());
+        assert!(build_host_command(&run_args(
+            Some("pin.json".into()),
+            Some("state.json".into()),
+            false
+        ))
+        .is_err());
+        assert!(build_host_command(&run_args(Some("pin.json".into()), None, true)).is_err());
+        assert!(build_host_command(&run_args(None, Some("state.json".into()), true)).is_err());
+    }
+
+    #[test]
+    fn run_forwards_paths_without_shell_interpolation() {
+        let args = run_args(Some("pins/trusted app.json".into()), None, false);
+        let command = build_host_command(&args).unwrap();
+        assert_eq!(command.get_program(), args.host_binary.as_os_str());
+        let forwarded: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            forwarded,
+            vec![
+                "--release",
+                "release dir/release.json",
+                "--key",
+                "keys/publisher key.json",
+                "--pin",
+                "pins/trusted app.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn run_forwards_os_trust_store_selection() {
+        let command = build_host_command(&run_args(None, None, true)).unwrap();
+        let forwarded: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            forwarded.last().map(String::as_str),
+            Some("--os-trust-store")
+        );
+    }
+
+    #[test]
+    fn run_parser_requires_core_paths_and_rejects_conflicting_trust_sources() {
+        assert!(Cli::try_parse_from(["mycelium", "run"]).is_err());
+        assert!(Cli::try_parse_from([
+            "mycelium",
+            "run",
+            "--release",
+            "r",
+            "--key",
+            "k",
+            "--host-binary",
+            "h",
+            "--pin",
+            "p",
+            "--state",
+            "s",
+        ])
+        .is_err());
+    }
 
     fn test_temp_dir(label: &str) -> PathBuf {
         let unique = std::time::SystemTime::now()
