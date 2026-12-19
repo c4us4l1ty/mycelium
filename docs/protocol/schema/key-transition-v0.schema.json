@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mycelium:key-transition:v0:schema",
+  "title": "Mycelium publisher key transition v0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["payload", "signature"],
+  "properties": {
+    "payload": { "$ref": "#/$defs/payload" },
+    "signature": { "$ref": "#/$defs/signature" }
+  },
+  "$defs": {
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "app_id", "sequence", "previous_key_id", "next_key_id"],
+      "properties": {
+        "format": { "const": "mycelium.key-transition.v0" },
+        "app_id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Exact next transition sequence, bounded to the interoperable integer range of canonical JSON implementations."
+        },
+        "previous_key_id": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "next_key_id": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      }
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "key_id", "value"],
+      "properties": {
+        "algorithm": { "const": "Ed25519" },
+        "key_id": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "value": { "type": "string", "pattern": "^[a-f0-9]{128}$" }
+      }
+    }
+  }
+}

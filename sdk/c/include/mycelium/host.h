@@ -6,8 +6,10 @@
 #if defined(__wasm__)
 #  define MYCELIUM_HOST_IMPORT(name) \
      __attribute__((import_module("mycelium_host_v0"), import_name(name)))
+#  define MYCELIUM_GUEST_EXPORT(name) __attribute__((export_name(name)))
 #else
 #  define MYCELIUM_HOST_IMPORT(name)
+#  define MYCELIUM_GUEST_EXPORT(name)
 #endif
 
 #ifdef __cplusplus
@@ -23,12 +25,15 @@ void mycelium_frame_submit(const uint8_t *rgba, uint32_t width,
                            uint32_t height, uint32_t stride)
     MYCELIUM_HOST_IMPORT("frame_submit");
 
-/* Guest exports required/optional by ABI v0. The app defines start/event/stop. */
-int32_t mycelium_start(void);
-void mycelium_event(uint32_t ptr, uint32_t length);
-uint32_t mycelium_alloc(uint32_t length);
-void mycelium_dealloc(uint32_t ptr, uint32_t length);
-void mycelium_stop(void);
+/* Guest exports required/optional by ABI v0. Definitions may include this header. */
+int32_t mycelium_start(void) MYCELIUM_GUEST_EXPORT("mycelium_start");
+void mycelium_event(uint32_t ptr, uint32_t length)
+    MYCELIUM_GUEST_EXPORT("mycelium_event");
+uint32_t mycelium_alloc(uint32_t length)
+    MYCELIUM_GUEST_EXPORT("mycelium_alloc");
+void mycelium_dealloc(uint32_t ptr, uint32_t length)
+    MYCELIUM_GUEST_EXPORT("mycelium_dealloc");
+void mycelium_stop(void) MYCELIUM_GUEST_EXPORT("mycelium_stop");
 
 #ifdef __cplusplus
 }

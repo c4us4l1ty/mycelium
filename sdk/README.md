@@ -2,7 +2,7 @@
 
 This directory contains bindings for existing developer projects; it does not contain demo applications.
 
-- `c/include/mycelium/host.h` declares the v0 C ABI imports and expected guest exports. It can also be included from C++.
-- `rust/` is a no-std Rust crate for the same host calls and event buffer helpers.
+- `c/include/mycelium/host.h` declares the v0 C ABI imports and expected guest exports. On Wasm builds it annotates host imports and guest exports; it can also be included from C++.
+- `rust/` is a no-std Rust crate for the same host calls and event buffer helpers. Existing Rust projects must export their ABI entry points (for example with `#[no_mangle] pub extern "C" fn mycelium_start() -> i32`).
 
-Both are initial bindings for the ABI proposal in `docs/protocol/ABI-v0.md`. They do not yet provide a complete application framework or any network/storage capability. Build and integration conformance tests are pending because this environment has no Rust/C Wasm toolchain installed.
+Both are initial bindings for the ABI proposal in `docs/protocol/ABI-v0.md`. They do not yet provide a complete application framework or any network/storage capability. CI builds the Rust library for `wasm32-unknown-unknown`; C/C++ Wasm compilation and end-to-end integration conformance tests remain pending. This local sandbox still has no Rust toolchain.

@@ -1,0 +1,403 @@
+//! End-to-end contract tests for the isolated Wasm host executor.
+//!
+//! Every case feeds a hand-built `wasm32-unknown-unknown` module through
+//! `execute_release*` against a release signed for the exact bytes, and
+//! asserts the fail-closed error (or bounded output) the ABI v0 contract
+//! requires. Module fixtures live in `wasm_consts.rs`.
+
+#[path = "wasm_consts.rs"]
+mod wasm_consts;
+
+use wasm_consts::*;
+
+use ed25519_dalek::SigningKey;
+use mycelium_core::{
+    artifact_sha256, sign_release, AppIdentity, ArtifactDescriptor, PublisherPublicKey,
+    ReleasePayload, SignedRelease, HOST_ABI, RELEASE_FORMAT,
+};
+use mycelium_host::{
+    execute_release, execute_release_with_events, ExecutionError, ExecutionLimits,
+    ExecutionOutput,
+};
+
+const VALID_EVENT: &str = r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"go"}"#;
+
+/// Sign `wasm` as the `test.app` release and return the trusted key.
+fn signed(wasm: &[u8]) -> (SignedRelease, PublisherPublicKey) {
+    let payload = ReleasePayload {
+        format: RELEASE_FORMAT.to_string(),
+        app: AppIdentity {
+            id: "test.app".to_string(),
+            name: "T".to_string(),
+            version: "0.1.0".to_string(),
+        },
+        abi: HOST_ABI.to_string(),
+        target: "wasm32-unknown-unknown".to_string(),
+        artifact: ArtifactDescriptor {
+            path: "app.wasm".to_string(),
+            media_type: "application/wasm".to_string(),
+            size: wasm.len() as u64,
+            sha256: artifact_sha256(wasm),
+        },
+        capabilities: vec![],
+    };
+    sign_release(payload, &SigningKey::from_bytes(&[7u8; 32])).expect("sign release")
+}
+
+fn run(wasm: &[u8]) -> Result<ExecutionOutput, ExecutionError> {
+    let (release, key) = signed(wasm);
+    execute_release(&release, &key, wasm)
+}
+
+fn run_with_events<'a, S: AsRef<str>>(
+    wasm: &[u8],
+    events: &[S],
+) -> Result<ExecutionOutput, ExecutionError> {
+    let (release, key) = signed(wasm);
+    execute_release_with_events(&release, &key, wasm, ExecutionLimits::default(), events)
+}
+
+fn violation_of(result: Result<ExecutionOutput, ExecutionError>) -> String {
+    match result {
+        Err(ExecutionError::ImportViolation(message)) => message,
+        other => panic!("expected ImportViolation, got {other:?}"),
+    }
+}
+
+fn event_rejected_of(result: Result<ExecutionOutput, ExecutionError>) -> String {
+    match result {
+        Err(ExecutionError::EventRejected(message)) => message,
+        other => panic!("expected EventRejected, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Start status
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nonzero_start_status_fails_and_discards_output() {
+    let err = run(STATUS42).expect_err("status 42 must fail");
+    assert!(matches!(err, ExecutionError::StartFailed { status: 42 }), "{err:?}");
+}
+
+#[test]
+fn zero_start_status_succeeds() {
+    let out = run(STATUS0).expect("status 0 must run");
+    assert_eq!(out.status, 0);
+    assert!(out.ui.is_none());
+    assert!(out.frame.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Guest logging
+// ---------------------------------------------------------------------------
+
+#[test]
+fn log_entries_are_collected() {
+    let out = run(LOG_HELLO).expect("log hello");
+    assert_eq!(out.logs, vec!["hello from guest".to_string()]);
+}
+
+#[test]
+fn log_out_of_bounds_pointer_is_rejected() {
+    let message = violation_of(run(LOG_OOB));
+    assert!(message.contains("bounds") || message.contains("outside"), "{message}");
+}
+
+#[test]
+fn log_negative_pointer_is_rejected() {
+    let message = violation_of(run(LOG_NEGATIVE));
+    assert!(message.contains("negative"), "{message}");
+}
+
+#[test]
+fn log_invalid_utf8_is_rejected() {
+    let message = violation_of(run(LOG_BAD_UTF8));
+    assert!(message.contains("UTF-8") || message.contains("utf"), "{message}");
+}
+
+#[test]
+fn log_over_budget_is_rejected() {
+    // Two-page guest logging 40,000 bytes: in bounds, over MAX_LOG_BYTES.
+    let message = violation_of(run(LOG_TOO_BIG));
+    assert!(message.contains("8192") || message.contains("budget") || message.contains("exceeds"), "{message}");
+}
+
+// ---------------------------------------------------------------------------
+// Frame submission
+// ---------------------------------------------------------------------------
+
+#[test]
+fn frame_with_too_small_stride_is_rejected() {
+    let message = violation_of(run(FRAME_BAD_STRIDE));
+    assert!(message.contains("stride"), "{message}");
+}
+
+#[test]
+fn frame_over_total_budget_is_rejected() {
+    // 4096x4096, stride 16384 = 64 MiB, far over the 4 MiB frame budget.
+    let message = violation_of(run(FRAME_TOTAL_OVER_BUDGET));
+    assert!(message.contains("byte limit") || message.contains("exceeds"), "{message}");
+}
+
+#[test]
+fn frame_negative_dimension_is_rejected() {
+    let message = violation_of(run(FRAME_NEGATIVE));
+    assert!(message.contains("positive"), "{message}");
+}
+
+#[test]
+fn valid_frame_is_captured() {
+    let out = run(FRAME_OK).expect("valid frame");
+    let frame = out.frame.expect("frame captured");
+    assert_eq!(frame.width, 2);
+    assert_eq!(frame.height, 2);
+    assert_eq!(frame.stride, 8);
+    assert_eq!(frame.rgba.len(), 16);
+}
+
+// ---------------------------------------------------------------------------
+// UI submission
+// ---------------------------------------------------------------------------
+
+#[test]
+fn valid_ui_envelope_is_accepted() {
+    let out = run(UI_OK).expect("ui ok");
+    let ui = out.ui.expect("ui captured");
+    assert_eq!(
+        ui,
+        r#"{"abi":"mycelium.ui.v0","title":"T","elements":[]}"#
+    );
+}
+
+#[test]
+fn ui_with_invalid_element_is_rejected() {
+    let message = violation_of(run(UI_INVALID_ELEMENT));
+    assert!(!message.is_empty());
+}
+
+#[test]
+fn ui_with_duplicate_ids_is_rejected() {
+    let message = violation_of(run(UI_DUPLICATE_IDS));
+    assert!(message.contains("duplicate") || message.contains("id"), "{message}");
+}
+
+#[test]
+fn ui_with_wrong_abi_is_rejected() {
+    let message = violation_of(run(UI_BAD_ABI));
+    assert!(message.contains("abi"), "{message}");
+}
+
+#[test]
+fn ui_over_budget_is_rejected() {
+    let message = violation_of(run(UI_TOO_BIG));
+    assert!(message.contains("16384") || message.contains("exceeds"), "{message}");
+}
+
+// ---------------------------------------------------------------------------
+// Module shape: start section, exports, imports
+// ---------------------------------------------------------------------------
+
+#[test]
+fn module_level_start_section_is_rejected() {
+    let err = run(WITH_START_SECTION).expect_err("start section");
+    assert!(matches!(err, ExecutionError::UnexpectedStartSection), "{err:?}");
+}
+
+#[test]
+fn unknown_export_is_rejected() {
+    let err = run(UNKNOWN_EXPORT).expect_err("extra export");
+    match err {
+        ExecutionError::UnknownExport { name } => assert_eq!(name, "helper"),
+        other => panic!("expected UnknownExport, got {other:?}"),
+    }
+}
+
+#[test]
+fn missing_memory_definition_is_rejected() {
+    let err = run(NO_MEMORY_EXPORT).expect_err("no memory");
+    assert!(matches!(err, ExecutionError::InvalidMemoryCount(0)), "{err:?}");
+}
+
+#[test]
+fn missing_start_export_is_rejected() {
+    let err = run(NO_START_EXPORT).expect_err("no start");
+    match err {
+        ExecutionError::MissingExport { name } => assert_eq!(name, "mycelium_start"),
+        other => panic!("expected MissingExport, got {other:?}"),
+    }
+}
+
+#[test]
+fn start_export_with_wrong_signature_is_rejected() {
+    let err = run(START_WRONG_SIGNATURE).expect_err("bad start sig");
+    match err {
+        ExecutionError::ExportSignatureMismatch { name } => assert_eq!(name, "mycelium_start"),
+        other => panic!("expected ExportSignatureMismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn wasi_import_is_rejected() {
+    let err = run(IMPORT_WASI).expect_err("wasi");
+    match err {
+        ExecutionError::UnknownImport { module, name } => {
+            assert_eq!(module, "wasi_snapshot_preview1");
+            assert_eq!(name, "proc_exit");
+        }
+        other => panic!("expected UnknownImport, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_host_import_name_is_rejected() {
+    let err = run(IMPORT_UNKNOWN_HOST_FN).expect_err("unknown fn");
+    match err {
+        ExecutionError::UnknownImport { module, name } => {
+            assert_eq!(module, "mycelium_host_v0");
+            assert_eq!(name, "not_a_real_import");
+        }
+        other => panic!("expected UnknownImport, got {other:?}"),
+    }
+}
+
+#[test]
+fn foreign_module_import_is_rejected() {
+    let err = run(IMPORT_FOREIGN_MODULE).expect_err("env import");
+    match err {
+        ExecutionError::UnknownImport { module, .. } => assert_eq!(module, "env"),
+        other => panic!("expected UnknownImport, got {other:?}"),
+    }
+}
+
+#[test]
+fn log_import_with_wrong_signature_is_rejected() {
+    let err = run(IMPORT_LOG_WRONG_SIGNATURE).expect_err("bad log sig");
+    match err {
+        ExecutionError::ImportSignatureMismatch { name } => assert_eq!(name, "log"),
+        other => panic!("expected ImportSignatureMismatch, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime behaviour: traps and fuel
+// ---------------------------------------------------------------------------
+
+#[test]
+fn guest_unreachable_traps() {
+    let err = run(GUEST_UNREACHABLE).expect_err("unreachable");
+    assert!(matches!(err, ExecutionError::Trap(_)), "{err:?}");
+}
+
+#[test]
+fn infinite_loop_exhausts_fuel_not_time() {
+    let err = run(INFINITE_LOOP).expect_err("loop");
+    assert!(matches!(err, ExecutionError::FuelExhausted), "{err:?}");
+}
+
+#[test]
+fn memory_over_budget_is_rejected_at_instantiation() {
+    // Two-page memory with the default 64 MiB budget still fits; the
+    // fixture declares a memory the store limiter refuses outright.
+    let err = run(MEMORY_OVER_BUDGET).expect_err("big memory");
+    assert!(
+        matches!(err, ExecutionError::Instantiation(_)),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn optional_stop_export_with_correct_signature_is_accepted() {
+    let out = run(STOP_EXPORT).expect("stop export");
+    assert_eq!(out.status, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Event delivery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn valid_button_event_is_delivered_and_echoed() {
+    let out = run_with_events(EVENT_GROUP_FULL, &[VALID_EVENT]).expect("event ok");
+    assert_eq!(out.status, 0);
+    assert_eq!(out.logs.last().map(String::as_str), Some(VALID_EVENT));
+}
+
+#[test]
+fn events_without_delivery_group_are_unavailable() {
+    let err = run_with_events(STATUS0, &[VALID_EVENT])
+        .expect_err("no event group");
+    assert!(
+        matches!(err, ExecutionError::EventDeliveryUnavailable),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn partial_event_group_is_rejected() {
+    let err = run(EVENT_GROUP_PARTIAL).expect_err("partial group");
+    assert!(
+        matches!(err, ExecutionError::IncompleteEventExports),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn event_targeting_stale_id_is_rejected() {
+    let stale = r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"nope"}"#;
+    let message = event_rejected_of(run_with_events(EVENT_GROUP_FULL, &[stale]));
+    assert!(message.contains("nope") || message.contains("target"), "{message}");
+}
+
+#[test]
+fn event_type_mismatched_with_control_is_rejected() {
+    let wrong = r#"{"abi":"mycelium.event.v0","type":"input_change","target_id":"go","value":"x"}"#;
+    let message = event_rejected_of(run_with_events(EVENT_GROUP_FULL, &[wrong]));
+    assert!(!message.is_empty());
+}
+
+#[test]
+fn schema_invalid_event_is_rejected() {
+    let message = event_rejected_of(run_with_events(EVENT_GROUP_FULL, &[r#"{"type":"nope"}"#]));
+    assert!(!message.is_empty());
+}
+
+#[test]
+fn oversized_event_is_rejected() {
+    let mut padded = String::from(r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"go"} "#);
+    while padded.len() <= 16 * 1024 {
+        padded.push(' ');
+    }
+    let message = event_rejected_of(run_with_events(EVENT_GROUP_FULL, &[padded.as_str()]));
+    assert!(message.contains("16384") || message.contains("exceeds"), "{message}");
+}
+
+#[test]
+fn event_with_unknown_field_is_rejected() {
+    let extra = r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"go","extra":true}"#;
+    let message = event_rejected_of(run_with_events(EVENT_GROUP_FULL, &[extra]));
+    assert!(!message.is_empty());
+}
+
+#[test]
+fn event_count_over_budget_is_rejected() {
+    let events = vec![VALID_EVENT; 65];
+    let message = event_rejected_of(run_with_events(EVENT_GROUP_FULL, &events));
+    assert!(message.contains("65") || message.contains("budget"), "{message}");
+}
+
+// ---------------------------------------------------------------------------
+// Verification happens before anything else
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tampered_artifact_fails_verification() {
+    let mut wasm = STATUS0.to_vec();
+    // Flip one byte inside the start function body (last byte is `end`).
+    let last = wasm.len() - 1;
+    wasm[last] ^= 0x01;
+    let (release, key) = signed(STATUS0);
+    let err = execute_release(&release, &key, &wasm).expect_err("tampered");
+    assert!(matches!(err, ExecutionError::Release(_)), "{err:?}");
+}

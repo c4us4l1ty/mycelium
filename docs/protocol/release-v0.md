@@ -25,19 +25,19 @@ A release is a JSON envelope with three fields:
   "signature": {
     "algorithm": "Ed25519",
     "key_id": "SHA-256 of raw publisher public key",
-    "value": "hex Ed25519 signature over canonical payload bytes"
+    "value": "lowercase hex Ed25519 signature over canonical payload bytes"
   }
 }
 ```
 
-The displayed values are schema illustrations only; this repository does not include an example app or runnable guest module.
+The displayed values are schema illustrations only; this repository does not include an example app or runnable guest module. Machine-readable JSON Schemas are provided in `schema/release-v0.schema.json` and `schema/publisher-key-v0.schema.json`. They describe the field structure and basic bounds; implementations must still apply the normative validation rules below, including canonical HTTPS-origin and path checks. JSON Schema alone does not establish trust or verify signatures.
 
 ## Canonicalization and verification
 
 - Canonicalize only `payload` with RFC 8785 JSON Canonicalization Scheme (JCS).
 - Compute `release_hash = SHA-256(canonical_payload)`.
 - Sign the same canonical payload bytes with Ed25519.
-- The host must have an independently trusted `PublisherPublicKey` for `key_id`; a public key shipped beside its own signature is not a trust anchor.
+- The host must have an independently trusted `PublisherPublicKey` for `key_id`; a public key shipped beside its own signature is not a trust anchor. The proposed local app/key binding is described in `trust-pin-v0.md`; it is not a trust-store lifecycle or root of trust.
 - Before runtime instantiation, verify the publisher key identity, signature, release hash, artifact size, and artifact SHA-256. Minimal bounded parsing is still required before verification.
 - Artifact paths are relative to the release origin; reject absolute, parent-traversal, encoded/ambiguous, or cross-origin paths.
 

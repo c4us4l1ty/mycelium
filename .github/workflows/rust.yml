@@ -24,3 +24,34 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build -p mycelium-sdk --target wasm32-unknown-unknown
       - run: cargo clippy --workspace --all-targets
+      - name: Check C and C++ guest header syntax
+        run: |
+          printf '#include "sdk/c/include/mycelium/host.h"\nint main(void) { return 0; }\n' | cc -x c -fsyntax-only -
+          printf '#include "sdk/c/include/mycelium/host.h"\nint main() { return 0; }\n' | c++ -x c++ -fsyntax-only -
+      - name: Validate protocol JSON Schemas
+        run: |
+          for schema in docs/protocol/schema/*.schema.json; do
+            npm exec --yes --package=ajv-cli@5.0.0 -- ajv compile --spec=draft2020 -s "$schema"
+          done
+
+  msrv:
+    name: Minimum supported Rust (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Test workspace on declared MSRV
+        run: |
+          set +e
+          cargo test --workspace > /tmp/msrv-test.log 2>&1
+          status=$?
+          cat /tmp/msrv-test.log
+          if [ "$status" -ne 0 ]; then
+            diagnostic="$(tail -n 30 /tmp/msrv-test.log | tr '\n' ' ' | cut -c1-5000)"
+            echo "::error title=MSRV cargo test failure::$diagnostic"
+            exit "$status"
+          fi
+      - run: cargo build -p mycelium-sdk --target wasm32-unknown-unknown
