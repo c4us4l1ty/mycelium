@@ -353,7 +353,7 @@ async function verifyAndLoad(originText, pin, signal, beforeArtifact = () => und
   } catch (error) { throw new Error(`invalid release JSON: ${error.message}`); }
   const { artifactPath, networkOrigins } = await verifySignedRelease(release, publisher, pin);
   assertSelectedReleaseOrigin(release, origin.href);
-  const versionFloor = beforeArtifact(release);
+  const launchAuthorization = await beforeArtifact(release, networkOrigins);
 
   const artifactUrl = new URL(artifactPath.split("/").map(encodeURIComponent).join("/"), origin);
   if (artifactUrl.origin !== origin.origin || !artifactUrl.pathname.startsWith(origin.pathname)) {
@@ -364,7 +364,7 @@ async function verifyAndLoad(originText, pin, signal, beforeArtifact = () => und
   const artifactHash = new Uint8Array(await crypto.subtle.digest("SHA-256", artifact));
   const artifactHashHex = [...artifactHash].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   if (artifactHashHex !== release.payload.artifact.sha256) throw new Error("artifact digest does not match signed descriptor");
-  return { release, artifact, networkOrigins, versionFloor };
+  return { release, artifact, networkOrigins, launchAuthorization };
 }
 
 export function sectionHasStartSection(wasm) {
@@ -517,17 +517,24 @@ async function launch(origin, pin, signal) {
   if (typeof Worker === "undefined" || !globalThis.crypto?.subtle) throw new Error("this browser lacks required Worker or WebCrypto support");
   const timeout = setTimeout(() => activeLaunchController?.abort(), 30_000);
   let verified;
-  try { verified = await verifyAndLoad(origin, pin, signal, checkVersionFloor); }
+  try {
+    verified = await verifyAndLoad(origin, pin, signal, async (release, networkOrigins) => {
+      const floor = checkVersionFloor(release);
+      if (networkOrigins.length > 0) {
+        const granted = await requestNetworkConsent(release.payload.app, networkOrigins);
+        if (signal.aborted) throw new Error("release transfer interrupted; guest was not started");
+        if (!granted) throw new Error("network capability was not granted; app launch cancelled");
+      }
+      if (signal.aborted) throw new Error("release transfer interrupted; guest was not started");
+      return floor;
+    });
+  }
   catch (error) {
     if (signal.aborted) throw new Error("release transfer interrupted or timed out; guest was not started");
     throw error;
   } finally { clearTimeout(timeout); }
-  const versionFloor = verified.versionFloor;
+  const versionFloor = verified.launchAuthorization;
   document.querySelector("#cancel-launch").hidden = true;
-  if (verified.networkOrigins.length > 0 &&
-      !await requestNetworkConsent(verified.release.payload.app, verified.networkOrigins)) {
-    throw new Error("network capability was not granted; app launch cancelled");
-  }
   if (sectionHasStartSection(verified.artifact)) throw new Error("ABI v0 modules must not contain an implicit Wasm start section");
   saveVersionFloor(versionFloor);
   setStatus(`Verified ${verified.release.payload.app.id}@${verified.release.payload.app.version}; loading guest locally…`);
@@ -595,7 +602,11 @@ async function launch(origin, pin, signal) {
 
 function initPage() {
   const cancelButton = document.querySelector("#cancel-launch");
-  cancelButton.addEventListener("click", () => activeLaunchController?.abort());
+  cancelButton.addEventListener("click", () => {
+    activeLaunchController?.abort();
+    const dialog = document.querySelector("#network-consent");
+    if (dialog?.open) { dialog.returnValue = "deny"; dialog.close(); }
+  });
   const params = new URLSearchParams(location.search);
   for (const [id, param] of [["origin", "origin"], ["app-id", "appId"], ["key-id", "keyId"]]) {
     const value = params.get(param);

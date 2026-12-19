@@ -160,6 +160,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
   let failRelease = false;
   let stallArtifact = false;
   let stalledArtifactCount = 0;
+  let interruptedArtifactBytes = 0;
 
   const hostServer = createServer(tls, (request, response) => {
     const pathname = new URL(request.url, "https://runtime.test").pathname;
@@ -203,7 +204,9 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       if (stallArtifact) {
         stalledArtifactCount += 1;
         response.writeHead(200, { "Content-Length": artifact.byteLength, ...cors, "Content-Type": "application/wasm" });
-        response.write(artifact.subarray(0, Math.max(1, Math.floor(artifact.byteLength / 3))));
+        const partial = artifact.subarray(0, Math.max(1, Math.floor(artifact.byteLength / 3)));
+        interruptedArtifactBytes = partial.byteLength;
+        response.write(partial);
         return; // Keep the response open until the browser's explicit cancellation aborts it.
       }
       publisherTransfers.push({ path: url.pathname, size: artifact.byteLength });
@@ -322,12 +325,16 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await page.locator("#key-id").fill(keyId);
     assert.equal(publisherRequests.length, 0, "saving/searching shortcuts must not fetch or cache unchosen apps");
 
+    const denialTransferStart = publisherTransfers.length;
     await page.locator("#launch").click();
     await page.locator("#network-consent").waitFor({ state: "visible" });
     await page.locator("#network-consent").getByRole("button", { name: "Cancel launch" }).click();
     await waitUntil(async () => (await page.locator("#status").innerText()).includes("not granted"));
     assert.match(await page.locator("#status").innerText(), /not granted/);
     assert.equal(backendRequests.length, 0, "denied capability must make no backend request");
+    assert.deepEqual(publisherTransfers.slice(denialTransferStart).map((transfer) => transfer.path).sort(),
+      ["/apps/demo/publisher.public.json", "/apps/demo/release.json"],
+      "network denial must happen before transferring the Wasm artifact");
 
     const transferStart = publisherRequests.length;
     const transferByteStart = publisherTransfers.length;
@@ -385,10 +392,14 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     stallArtifact = true;
     const previousStalls = stalledArtifactCount;
     await interruptedPage.locator("#launch").click();
+    await interruptedPage.locator("#network-consent").waitFor({ state: "visible" });
+    await interruptedPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
     await waitUntil(() => stalledArtifactCount > previousStalls);
     await interruptedPage.locator("#cancel-launch").click();
     await interruptedPage.waitForFunction(() => document.querySelector("#status").textContent.includes("interrupted"));
     assert.equal(await interruptedPage.locator("#app").isVisible(), false);
+    assert(interruptedArtifactBytes > 0 && interruptedArtifactBytes < artifact.byteLength,
+      "the test must abort after receiving only a partial artifact");
     assert.equal(backendRequests.length, 2, "an interrupted transfer cannot start app code");
     stallArtifact = false;
 
@@ -451,10 +462,11 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     const measuredTransfers = publisherTransfers.slice(transferByteStart);
     const successfulArtifactFetches = measuredTransfers.filter((transfer) => transfer.path.endsWith("app.wasm")).length;
     assert.equal(successfulArtifactFetches, 3, "the initial, updated, and embedded launches each transfer the selected artifact; no persistent cache is reused");
-    assert.equal(measuredTransfers.length, 11, "three cold launches transfer descriptor, key record, and artifact; the stale release stops after signed metadata");
-    const transferredBytes = measuredTransfers.reduce((total, transfer) => total + transfer.size, 0);
-    assert(transferredBytes > 0);
-    console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; three cold launches fetched ${transferredBytes} publisher bytes; interruption, rollback, offline and 503 all failed closed; no artifact cache reused.`);
+    assert.equal(measuredTransfers.length, 13,
+      "three launches transfer descriptor, key, and artifact; stale and interrupted attempts transfer metadata only");
+    const completedResponseBytes = measuredTransfers.reduce((total, transfer) => total + transfer.size, 0);
+    assert(completedResponseBytes > 0);
+    console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; ${successfulArtifactFetches} artifacts launched; ${completedResponseBytes} complete publisher-response bytes counted (stale/interrupted metadata included, partial bytes excluded); canceled after ${interruptedArtifactBytes}/${artifact.byteLength} artifact bytes; rollback, offline, and 503 failed closed; no artifact cache reused.`);
     await context.close();
   } finally {
     await browser?.close();

@@ -23,7 +23,7 @@ If the best product is a website or a Three.js game, build and publish the websi
 ## Release rules
 
 1. **No execution just because an artifact is signed.** The user/host must independently establish publisher identity. A signature answers “which key signed these bytes?”, not “are they safe?”
-2. **No implicit privilege.** A new app starts with no network or storage capability. Unsupported capability requests fail closed. Network consent names the signed destinations; users must understand that a permitted app can intentionally send data there.
+2. **No implicit privilege.** A new app starts with no network or storage capability. Unsupported capability requests fail closed. For the browser profile, the host verifies the signed destination list and asks before transferring the Wasm artifact; network consent names those destinations. Users must understand that a permitted app can intentionally send data there.
 3. **No app-owned system UI.** Publisher/app identity, permission decisions, authentication, and recovery UI must remain distinguishable from guest-rendered content. Never put host recovery secrets into an app form.
 4. **No hidden or background app intake.** Transfer only the user-selected release, verify it, and keep it transient unless the user deliberately chooses a future explicit cache policy. Cancellation, offline behavior, and failed updates must leave the attempted app stopped and no partial release treated as verified.
 5. **No “secure PDF” shortcut.** Static document/media output is not an execution container. If a later PDF route supports actions/scripts, it is a different threat model and cannot inherit Wasm guarantees.
