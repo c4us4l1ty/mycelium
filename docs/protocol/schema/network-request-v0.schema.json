@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mycelium:network-request:v0:schema",
+  "title": "Mycelium browser HTTPS request v0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["abi", "type", "request_id", "url", "method"],
+  "properties": {
+    "abi": { "const": "mycelium.network-request.v0" },
+    "type": { "const": "request" },
+    "request_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
+    "url": { "type": "string", "minLength": 9, "maxLength": 2048, "pattern": "^https://" },
+    "method": { "enum": ["GET", "POST"] },
+    "body": { "type": "string", "maxLength": 65536 },
+    "authorization": { "type": "string", "maxLength": 4096, "pattern": "^Bearer [A-Za-z0-9._~+/-]+=*$", "description": "Optional Bearer token; never persisted by the host and sent only to the exact approved origin." }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "method": { "const": "GET" } } },
+      "then": { "not": { "required": ["body"] } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "POST" } } },
+      "then": { "required": ["body"] }
+    }
+  ]
+}

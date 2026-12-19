@@ -12,11 +12,13 @@ use wasm_consts::*;
 
 use ed25519_dalek::SigningKey;
 use mycelium_core::{
-    artifact_sha256, sign_release, AppIdentity, ArtifactDescriptor, PublisherPublicKey,
-    ReleasePayload, SignedRelease, HOST_ABI, RELEASE_FORMAT,
+    artifact_sha256, sign_release, AppIdentity, ArtifactDescriptor, CapabilityRequest,
+    PublisherPublicKey, PublisherTrustPin, PublisherTrustState, ReleasePayload, SignedRelease,
+    HOST_ABI, RELEASE_FORMAT, TRUST_PIN_FORMAT, TRUST_STATE_FORMAT,
 };
 use mycelium_host::{
-    execute_release, execute_release_with_events, ExecutionError, ExecutionLimits, ExecutionOutput,
+    execute_release, execute_release_with_events, start_pinned_session, start_trust_state_session,
+    ExecutionError, ExecutionLimits, ExecutionOutput,
 };
 
 const VALID_EVENT: &str =
@@ -24,6 +26,13 @@ const VALID_EVENT: &str =
 
 /// Sign `wasm` as the `test.app` release and return the trusted key.
 fn signed(wasm: &[u8]) -> (SignedRelease, PublisherPublicKey) {
+    signed_with_capabilities(wasm, vec![])
+}
+
+fn signed_with_capabilities(
+    wasm: &[u8],
+    capabilities: Vec<CapabilityRequest>,
+) -> (SignedRelease, PublisherPublicKey) {
     let payload = ReleasePayload {
         format: RELEASE_FORMAT.to_string(),
         app: AppIdentity {
@@ -39,9 +48,18 @@ fn signed(wasm: &[u8]) -> (SignedRelease, PublisherPublicKey) {
             size: wasm.len() as u64,
             sha256: artifact_sha256(wasm),
         },
-        capabilities: vec![],
+        capabilities,
+        origins: None,
     };
     sign_release(payload, &SigningKey::from_bytes(&[7u8; 32])).expect("sign release")
+}
+
+fn pin_for(release: &SignedRelease, key: &PublisherPublicKey) -> PublisherTrustPin {
+    PublisherTrustPin {
+        format: TRUST_PIN_FORMAT.into(),
+        app_id: release.payload.app.id.clone(),
+        key_id: key.key_id.clone(),
+    }
 }
 
 fn run(wasm: &[u8]) -> Result<ExecutionOutput, ExecutionError> {
@@ -85,11 +103,110 @@ fn nonzero_start_status_is_failure() {
 }
 
 #[test]
+fn rust_sdk_guest_fixture_runs_in_the_reference_host() {
+    let Some(path) = std::env::var_os("MYCELIUM_RUST_FIXTURE_WASM") else {
+        eprintln!("skipping compiled Rust guest conformance fixture: CI build path is not set");
+        return;
+    };
+    let wasm = std::fs::read(path).expect("read compiled Rust guest fixture");
+    let (release, key) = signed(&wasm);
+    let output = execute_release(&release, &key, &wasm).expect("execute compiled Rust guest");
+    assert_eq!(output.status, 0);
+    assert_eq!(output.logs, vec!["Rust guest fixture started".to_string()]);
+    assert_eq!(
+        output.ui.as_deref(),
+        Some(
+            r#"{"abi":"mycelium.ui.v0","title":"Rust SDK fixture","elements":[{"type":"text","text":"Runs through Mycelium ABI v0"}]}"#
+        )
+    );
+}
+
+#[test]
+fn cpp_sdk_guest_fixture_runs_ui_and_frame_through_the_reference_host() {
+    let Some(path) = std::env::var_os("MYCELIUM_CPP_FIXTURE_WASM") else {
+        eprintln!("skipping compiled C++ guest conformance fixture: CI build path is not set");
+        return;
+    };
+    let wasm = std::fs::read(path).expect("read compiled C++ guest fixture");
+    let (release, key) = signed(&wasm);
+    let output = execute_release(&release, &key, &wasm).expect("execute compiled C++ guest");
+    assert_eq!(output.status, 0);
+    assert_eq!(output.logs, vec!["C++ guest fixture started".to_string()]);
+    assert_eq!(
+        output.ui.as_deref(),
+        Some(
+            r#"{"abi":"mycelium.ui.v0","title":"C++ SDK fixture","elements":[{"type":"text","text":"Runs through Mycelium ABI v0"}]}"#
+        )
+    );
+    let frame = output.frame.expect("C++ fixture submits one frame");
+    assert_eq!((frame.width, frame.height, frame.stride), (1, 1, 4));
+    assert_eq!(frame.rgba, [24u8, 128u8, 220u8, 255u8]);
+}
+
+#[test]
+fn c_sdk_guest_fixture_runs_through_the_reference_host() {
+    let Some(path) = std::env::var_os("MYCELIUM_C_FIXTURE_WASM") else {
+        eprintln!("skipping compiled C guest conformance fixture: CI build path is not set");
+        return;
+    };
+    let wasm = std::fs::read(path).expect("read compiled C guest fixture");
+    let (release, key) = signed(&wasm);
+    let output = execute_release(&release, &key, &wasm).expect("execute compiled C guest");
+    assert_eq!(output.status, 0);
+    assert_eq!(output.logs, vec!["C guest fixture started".to_string()]);
+    assert_eq!(
+        output.ui.as_deref(),
+        Some(
+            r#"{"abi":"mycelium.ui.v0","title":"C SDK fixture","elements":[{"type":"text","text":"Runs through Mycelium ABI v0"}]}"#
+        )
+    );
+    assert!(output.frame.is_none());
+}
+
+#[test]
 fn zero_start_status_succeeds() {
     let out = run(STATUS0).expect("status 0 must run");
     assert_eq!(out.status, 0);
     assert!(out.ui.is_none());
     assert!(out.frame.is_none());
+}
+
+#[test]
+fn signed_but_unsupported_capabilities_fail_closed_before_execution() {
+    let (release, key) = signed_with_capabilities(
+        STATUS0,
+        vec![
+            CapabilityRequest::NetworkEgress {
+                origins: vec!["https://api.example".into()],
+            },
+            CapabilityRequest::LocalStorage { quota_bytes: 4096 },
+        ],
+    );
+    let expected = "network_egress, local_storage";
+
+    for result in [
+        execute_release(&release, &key, STATUS0).map(|_| ()),
+        start_pinned_session(&release, &pin_for(&release, &key), &key, STATUS0).map(|_| ()),
+        start_trust_state_session(
+            &release,
+            &PublisherTrustState {
+                format: TRUST_STATE_FORMAT.into(),
+                app_id: release.payload.app.id.clone(),
+                key_id: key.key_id.clone(),
+                sequence: 0,
+            },
+            &key,
+            STATUS0,
+        )
+        .map(|_| ()),
+    ] {
+        match result {
+            Err(ExecutionError::UnsupportedCapabilities { capabilities }) => {
+                assert_eq!(capabilities, expected);
+            }
+            other => panic!("expected unsupported-capability rejection, got {other:?}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -332,6 +449,88 @@ fn memory_over_budget_is_rejected_at_instantiation() {
 fn optional_stop_export_with_correct_signature_is_accepted() {
     let out = run(STOP_EXPORT).expect("stop export");
     assert_eq!(out.status, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Pinned, live guest sessions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pinned_session_keeps_guest_live_across_multiple_events() {
+    let (release, key) = signed(EVENT_GROUP_FULL);
+    let pin = pin_for(&release, &key);
+    let mut session =
+        start_pinned_session(&release, &pin, &key, EVENT_GROUP_FULL).expect("trusted guest starts");
+
+    assert!(session.is_running());
+    session.dispatch_event(VALID_EVENT).expect("first event");
+    session.dispatch_event(VALID_EVENT).expect("second event");
+
+    let output = session.output();
+    assert_eq!(output.logs, vec![VALID_EVENT, VALID_EVENT]);
+    assert!(output.fuel_consumed > 0);
+    session.stop().expect("session stops");
+    assert!(!session.is_running());
+}
+
+#[test]
+fn pinned_session_rejects_wrong_app_pin_before_execution() {
+    let (release, key) = signed(STATUS0);
+    let mut pin = pin_for(&release, &key);
+    pin.app_id = "other.app".into();
+
+    let err = start_pinned_session(&release, &pin, &key, STATUS0)
+        .err()
+        .expect("wrong app pin rejected");
+    assert!(matches!(err, ExecutionError::Release(_)), "{err:?}");
+}
+
+#[test]
+fn pinned_session_rejects_tampered_artifact_before_module_parsing() {
+    let (release, key) = signed(STATUS0);
+    let pin = pin_for(&release, &key);
+    let mut tampered = STATUS0.to_vec();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+
+    let err = start_pinned_session(&release, &pin, &key, &tampered)
+        .err()
+        .expect("tampered artifact rejected");
+    assert!(matches!(err, ExecutionError::Release(_)), "{err:?}");
+}
+
+#[test]
+fn pinned_session_rejects_signed_invalid_wasm_module() {
+    let invalid_wasm = b"not a WebAssembly module";
+    let (release, key) = signed(invalid_wasm);
+    let pin = pin_for(&release, &key);
+
+    let err = start_pinned_session(&release, &pin, &key, invalid_wasm)
+        .err()
+        .expect("invalid module rejected");
+    assert!(matches!(err, ExecutionError::InvalidModule(_)), "{err:?}");
+}
+
+#[test]
+fn trust_state_session_accepts_active_key_and_app() {
+    let (release, key) = signed(STATUS0);
+    let state = PublisherTrustState::from_pin(&pin_for(&release, &key)).unwrap();
+
+    let session = start_trust_state_session(&release, &state, &key, STATUS0)
+        .expect("active trust state permits launch");
+    assert!(session.is_running());
+}
+
+#[test]
+fn trust_state_session_rejects_wrong_app_before_execution() {
+    let (release, key) = signed(STATUS0);
+    let mut state = PublisherTrustState::from_pin(&pin_for(&release, &key)).unwrap();
+    state.app_id = "other.app".into();
+
+    let err = start_trust_state_session(&release, &state, &key, STATUS0)
+        .err()
+        .expect("wrong trust-state app rejected");
+    assert!(matches!(err, ExecutionError::Release(_)), "{err:?}");
 }
 
 // ---------------------------------------------------------------------------

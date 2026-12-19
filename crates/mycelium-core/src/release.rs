@@ -8,6 +8,7 @@ pub const HOST_ABI: &str = "mycelium.host.v0";
 pub const PUBLISHER_KEY_FORMAT: &str = "mycelium.publisher-key.v0";
 pub const TRUST_PIN_FORMAT: &str = "mycelium.trust-pin.v0";
 pub const TRUST_STATE_FORMAT: &str = "mycelium.trust-state.v0";
+pub const RELEASE_VERSION_STATE_FORMAT: &str = "mycelium.release-version-state.v0";
 pub const KEY_TRANSITION_FORMAT: &str = "mycelium.key-transition.v0";
 pub const MAX_KEY_TRANSITION_SEQUENCE: u64 = 9_007_199_254_740_991;
 const KEY_TRANSITION_DOMAIN: &[u8] = b"mycelium.key-transition.v0\0";
@@ -48,6 +49,10 @@ pub struct ReleasePayload {
     pub target: String,
     pub artifact: ArtifactDescriptor,
     pub capabilities: Vec<CapabilityRequest>,
+    /// Optional publisher-controlled HTTPS release directories covered by this signature.
+    /// `None` preserves verification of legacy v0 descriptors that predate origin binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origins: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +105,18 @@ pub struct PublisherTrustState {
     pub sequence: u64,
 }
 
+/// Caller-maintained floor for the newest accepted signed release.
+/// The state must be stored and updated atomically; it is not self-authenticating.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseVersionState {
+    pub format: String,
+    pub app_id: String,
+    pub version: String,
+    /// Release digest accepted at `version`, preventing same-version replacement.
+    pub release_hash: String,
+}
+
 /// A publisher-authorized transition from one signing key to its successor.
 /// `sequence` must be checked against monotonic state stored by the verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +154,14 @@ pub enum ReleaseError {
     InvalidTrustPin,
     #[error("trust state format, app identity, key identity, or sequence is invalid")]
     InvalidTrustState,
+    #[error("release-version state is invalid")]
+    InvalidReleaseVersionState,
+    #[error("app version must be a canonical semantic version when rollback state is enabled")]
+    InvalidReleaseVersion,
+    #[error("release version rollback rejected: candidate {candidate} is older than accepted {accepted}")]
+    ReleaseVersionRollback { accepted: String, candidate: String },
+    #[error("release version {version} conflicts with the previously accepted release digest")]
+    ReleaseVersionConflict { version: String },
     #[error("release hash does not match the canonical payload")]
     ReleaseHashMismatch,
     #[error("signature is not valid for this payload")]
@@ -201,6 +226,32 @@ impl ReleasePayload {
                 "artifact SHA-256 must be 64 lowercase hexadecimal characters".into(),
             ));
         }
+        if let Some(origins) = &self.origins {
+            if origins.is_empty() || origins.len() > 16 {
+                return Err(ReleaseError::Invalid(
+                    "release origins must contain 1–16 HTTPS directory URLs".into(),
+                ));
+            }
+            for (index, origin) in origins.iter().enumerate() {
+                let parsed = url::Url::parse(origin).map_err(|_| {
+                    ReleaseError::Invalid("release origin is not a valid absolute URL".into())
+                })?;
+                if parsed.scheme() != "https"
+                    || parsed.host_str().is_none()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                    || !parsed.path().ends_with('/')
+                    || parsed.as_str() != origin.as_str()
+                    || origins[..index].iter().any(|previous| previous == origin)
+                {
+                    return Err(ReleaseError::Invalid(
+                        "release origins must be unique canonical HTTPS directory URLs without credentials, query, or fragment".into(),
+                    ));
+                }
+            }
+        }
         for capability in &self.capabilities {
             match capability {
                 CapabilityRequest::NetworkEgress { origins } => {
@@ -262,6 +313,89 @@ impl PublisherTrustState {
         }
         Ok(())
     }
+}
+
+impl ReleaseVersionState {
+    /// Create an initial floor from an independently verified release.
+    pub fn from_verified_release(release: &SignedRelease) -> Result<Self, ReleaseError> {
+        release.payload.validate()?;
+        parse_canonical_version(&release.payload.app.version)?;
+        if !is_lowercase_hex(&release.release_hash, 64) {
+            return Err(ReleaseError::InvalidReleaseVersionState);
+        }
+        Ok(Self {
+            format: RELEASE_VERSION_STATE_FORMAT.into(),
+            app_id: release.payload.app.id.clone(),
+            version: release.payload.app.version.clone(),
+            release_hash: release.release_hash.clone(),
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), ReleaseError> {
+        if self.format != RELEASE_VERSION_STATE_FORMAT
+            || validate_app_id(&self.app_id).is_err()
+            || !is_lowercase_hex(&self.release_hash, 64)
+            || parse_canonical_version(&self.version).is_err()
+        {
+            return Err(ReleaseError::InvalidReleaseVersionState);
+        }
+        Ok(())
+    }
+}
+
+/// Reject a release older than the caller-maintained accepted release floor.
+/// A state file can itself be rolled back unless stored in a protected monotonic system.
+pub fn check_release_version(
+    release: &SignedRelease,
+    state: &ReleaseVersionState,
+) -> Result<(), ReleaseError> {
+    state.validate()?;
+    release.payload.validate()?;
+    if release.payload.app.id != state.app_id {
+        return Err(ReleaseError::AppIdentityMismatch);
+    }
+    let current = parse_canonical_version(&state.version)?;
+    let candidate = parse_canonical_version(&release.payload.app.version)?;
+    match candidate.cmp(&current) {
+        std::cmp::Ordering::Less => {
+            return Err(ReleaseError::ReleaseVersionRollback {
+                accepted: state.version.clone(),
+                candidate: release.payload.app.version.clone(),
+            });
+        }
+        std::cmp::Ordering::Equal if release.release_hash != state.release_hash => {
+            return Err(ReleaseError::ReleaseVersionConflict {
+                version: state.version.clone(),
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Compute the next release floor after the caller has authenticated the release
+/// and verified its artifact. Equal version+digest is idempotent; lower versions
+/// and same-version replacements are rejected.
+pub fn next_release_version_state(
+    release: &SignedRelease,
+    current: Option<&ReleaseVersionState>,
+) -> Result<ReleaseVersionState, ReleaseError> {
+    let next = ReleaseVersionState::from_verified_release(release)?;
+    if let Some(current) = current {
+        check_release_version(release, current)?;
+        if next.version == current.version {
+            return Ok(current.clone());
+        }
+    }
+    Ok(next)
+}
+
+fn parse_canonical_version(value: &str) -> Result<semver::Version, ReleaseError> {
+    let version = semver::Version::parse(value).map_err(|_| ReleaseError::InvalidReleaseVersion)?;
+    if version.to_string() != value {
+        return Err(ReleaseError::InvalidReleaseVersion);
+    }
+    Ok(version)
 }
 
 impl PublisherPublicKey {
@@ -506,11 +640,22 @@ pub fn verify_trust_state_release(
 /// Call [`verify_release`] with an independently trusted publisher key as well;
 /// this function only checks the artifact commitment and does not authenticate it.
 pub fn verify_artifact(release: &SignedRelease, artifact: &[u8]) -> Result<(), ReleaseError> {
+    verify_artifact_commitment(release, artifact.len() as u64, &artifact_sha256(artifact))
+}
+
+/// Verify a streaming artifact's byte count and lowercase SHA-256 digest without
+/// retaining the artifact in memory. The release signature must be authenticated
+/// separately before relying on this check.
+pub fn verify_artifact_commitment(
+    release: &SignedRelease,
+    actual_size: u64,
+    actual_sha256: &str,
+) -> Result<(), ReleaseError> {
     release.payload.validate()?;
-    if artifact.len() as u64 != release.payload.artifact.size {
+    if actual_size != release.payload.artifact.size {
         return Err(ReleaseError::ArtifactSizeMismatch);
     }
-    if artifact_sha256(artifact) != release.payload.artifact.sha256 {
+    if actual_sha256 != release.payload.artifact.sha256 {
         return Err(ReleaseError::ArtifactDigestMismatch);
     }
     Ok(())
@@ -645,7 +790,94 @@ mod tests {
                 sha256: "a".repeat(64),
             },
             capabilities: vec![],
+            origins: None,
         }
+    }
+
+    fn signed_version(version: &str, app_name: &str) -> (SignedRelease, PublisherPublicKey) {
+        let mut payload = payload();
+        payload.app.version = version.into();
+        payload.app.name = app_name.into();
+        sign_release(payload, &SigningKey::from_bytes(&[12u8; 32])).unwrap()
+    }
+
+    #[test]
+    fn release_version_state_accepts_higher_and_idempotent_releases() {
+        let (first, key) = signed_version("1.2.3", "Delivery Client");
+        let state = ReleaseVersionState::from_verified_release(&first).unwrap();
+        let (next, _) = signed_version("1.3.0", "Delivery Client");
+        verify_release(&next, &key).unwrap();
+        let advanced = next_release_version_state(&next, Some(&state)).unwrap();
+        assert_eq!(advanced.version, "1.3.0");
+        assert_eq!(
+            next_release_version_state(&first, Some(&state)).unwrap(),
+            state
+        );
+    }
+
+    #[test]
+    fn release_version_state_rejects_downgrades_and_same_version_replacements() {
+        let (first, _) = signed_version("2.0.0", "Delivery Client");
+        let state = ReleaseVersionState::from_verified_release(&first).unwrap();
+        let (older, _) = signed_version("1.9.9", "Delivery Client");
+        assert!(matches!(
+            check_release_version(&older, &state),
+            Err(ReleaseError::ReleaseVersionRollback { .. })
+        ));
+        let (replacement, _) = signed_version("2.0.0", "Different signed content");
+        assert!(matches!(
+            check_release_version(&replacement, &state),
+            Err(ReleaseError::ReleaseVersionConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn release_version_state_requires_canonical_semver() {
+        let (release, _) = signed_version("release-two", "Delivery Client");
+        assert!(matches!(
+            ReleaseVersionState::from_verified_release(&release),
+            Err(ReleaseError::InvalidReleaseVersion)
+        ));
+    }
+
+    #[test]
+    fn release_origins_are_optional_and_must_be_unique_canonical_https_directories() {
+        let mut release_payload = payload();
+        assert!(release_payload.validate().is_ok());
+        release_payload.origins = Some(vec!["https://publisher.example/apps/demo/".into()]);
+        assert!(release_payload.validate().is_ok());
+
+        for invalid in [
+            vec![],
+            vec!["http://publisher.example/apps/demo/".into()],
+            vec!["https://publisher.example/apps/demo".into()],
+            vec!["https://user@publisher.example/apps/demo/".into()],
+            vec!["https://publisher.example/apps/demo/?version=1".into()],
+            vec!["https://publisher.example/apps/demo/#fragment".into()],
+            vec![
+                "https://publisher.example/apps/demo/".into(),
+                "https://publisher.example/apps/demo/".into(),
+            ],
+        ] {
+            let mut release_payload = payload();
+            release_payload.origins = Some(invalid);
+            assert!(release_payload.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_release_payload_without_origins_still_deserializes_and_verifies() {
+        let mut value = serde_json::to_value(payload()).unwrap();
+        value.as_object_mut().unwrap().remove("origins");
+        let legacy: ReleasePayload = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.origins, None);
+        let (release, key) = sign_release(legacy, &SigningKey::from_bytes(&[7u8; 32])).unwrap();
+        verify_release(&release, &key).unwrap();
+        assert!(!serde_json::to_value(release.payload)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("origins"));
     }
 
     #[test]
@@ -865,6 +1097,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[11u8; 32]);
         let (release, public_key) = sign_release(payload, &key).unwrap();
         verify_release_artifact(&release, &public_key, bytes).unwrap();
+        verify_artifact_commitment(&release, bytes.len() as u64, &artifact_sha256(bytes)).unwrap();
 
         assert!(matches!(
             verify_artifact(&release, b"wrong size"),
@@ -872,6 +1105,10 @@ mod tests {
         ));
         assert!(matches!(
             verify_artifact(&release, b"test WASM"),
+            Err(ReleaseError::ArtifactDigestMismatch)
+        ));
+        assert!(matches!(
+            verify_artifact_commitment(&release, bytes.len() as u64, &"0".repeat(64)),
             Err(ReleaseError::ArtifactDigestMismatch)
         ));
     }

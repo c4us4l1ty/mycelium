@@ -19,7 +19,8 @@ use mycelium_core::{
 };
 use wasmi::{
     core::{TrapCode, ValType},
-    Config, EnforcedLimits, Engine, Extern, ExternType, FuncType, Linker, Module, Store,
+    Config, EnforcedLimits, Engine, Extern, ExternType, Func, FuncType, Linker, Memory, Module,
+    Store,
 };
 use wasmparser::{Parser, Payload};
 
@@ -155,6 +156,13 @@ fn check_exports(module: &Module) -> Result<bool, ExecutionError> {
                     return Err(ExecutionError::ExportSignatureMismatch { name: EXPORT_STOP });
                 }
             }
+            "__data_end" | "__heap_base" => {
+                if !matches!(export.ty(), ExternType::Global(_)) {
+                    return Err(ExecutionError::ExportSignatureMismatch {
+                        name: "Rust toolchain metadata global",
+                    });
+                }
+            }
             other => {
                 return Err(ExecutionError::UnknownExport { name: other.into() });
             }
@@ -209,13 +217,153 @@ fn expect_memory(
     }
 }
 
-/// Execute a verified release: enforce the ABI v0 contract, run
-/// `mycelium_start`, deliver `events` (when given), and collect bounded
-/// output.
+/// A live Wasmi instance for one verified guest.
 ///
-/// The artifact is verified against `trusted_key` before anything else
-/// touches the bytes. A nonzero `mycelium_start` status discards all UI
-/// and frame output and dispatches no events.
+/// Each guest entrypoint receives a fresh instruction budget. The host
+/// application must additionally apply an event-rate policy appropriate
+/// to its UI loop.
+pub struct GuestSession {
+    store: Store<HostState>,
+    memory: Memory,
+    event_functions: Option<(Func, Func, Func)>,
+    stop: Option<Func>,
+    limits: ExecutionLimits,
+    fuel_consumed: u64,
+    running: bool,
+}
+
+impl GuestSession {
+    /// Validate and dispatch one UTF-8 JSON event to the live guest.
+    ///
+    /// The configured fuel budget applies to this guest entrypoint call.
+    /// The caller is responsible for enforcing any session-wide event-rate
+    /// policy. A guest trap or allocator failure stops the session.
+    pub fn dispatch_event(&mut self, event_json: &str) -> Result<ExecutionOutput, ExecutionError> {
+        if !self.running {
+            return Err(ExecutionError::Setup("guest session is stopped".into()));
+        }
+        let Some((alloc, event, dealloc)) = self.event_functions.clone() else {
+            return Err(ExecutionError::EventDeliveryUnavailable);
+        };
+        if self.limits.max_events == 0 {
+            return Err(ExecutionError::EventRejected("event budget is zero".into()));
+        }
+        schema::parse_and_validate_event(event_json, &self.store.data().controls)
+            .map_err(ExecutionError::EventRejected)?;
+        let len = i32::try_from(event_json.len()).map_err(|_| {
+            ExecutionError::EventRejected("event does not fit guest address space".into())
+        })?;
+        self.store
+            .set_fuel(self.limits.max_fuel)
+            .map_err(|error| ExecutionError::Setup(error.to_string()))?;
+
+        let result = self.dispatch_event_inner(alloc, event, dealloc, event_json, len);
+        if result.is_err() {
+            // Guest execution or allocator failure leaves session state
+            // uncertain; do not dispatch further input to this instance.
+            self.running = false;
+        }
+        result?;
+        self.record_fuel()?;
+        Ok(self.output())
+    }
+
+    fn dispatch_event_inner(
+        &mut self,
+        alloc: Func,
+        event: Func,
+        dealloc: Func,
+        event_json: &str,
+        len: i32,
+    ) -> Result<(), ExecutionError> {
+        let alloc = alloc
+            .typed::<(i32,), i32>(&self.store)
+            .map_err(|error| ExecutionError::Setup(error.to_string()))?;
+        let ptr = alloc
+            .call(&mut self.store, (len,))
+            .map_err(map_runtime_error)?;
+        let start = usize::try_from(ptr).map_err(|_| {
+            ExecutionError::EventRejected("mycelium_alloc returned a negative pointer".into())
+        })?;
+        let end = start
+            .checked_add(event_json.len())
+            .ok_or_else(|| ExecutionError::EventRejected("allocation range overflows".into()))?;
+        let slot = self
+            .memory
+            .data_mut(&mut self.store)
+            .get_mut(start..end)
+            .ok_or_else(|| {
+                ExecutionError::EventRejected(
+                    "mycelium_alloc returned an out-of-bounds pointer".into(),
+                )
+            })?;
+        slot.copy_from_slice(event_json.as_bytes());
+
+        event
+            .typed::<(i32, i32), ()>(&self.store)
+            .map_err(|error| ExecutionError::Setup(error.to_string()))?
+            .call(&mut self.store, (ptr, len))
+            .map_err(map_runtime_error)?;
+        dealloc
+            .typed::<(i32, i32), ()>(&self.store)
+            .map_err(|error| ExecutionError::Setup(error.to_string()))?
+            .call(&mut self.store, (ptr, len))
+            .map_err(map_runtime_error)
+    }
+
+    /// Return a snapshot of the latest bounded guest output.
+    ///
+    /// UI JSON and frame bytes remain untrusted data; this method does not
+    /// render them.
+    pub fn output(&self) -> ExecutionOutput {
+        let state = self.store.data();
+        ExecutionOutput {
+            status: 0,
+            logs: state.logs.clone(),
+            ui: state.ui.clone(),
+            frame: state.frame.clone(),
+            fuel_consumed: self.fuel_consumed,
+        }
+    }
+
+    /// Whether this guest instance may still receive events.
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// Stop the session and invoke the optional guest stop export once.
+    pub fn stop(&mut self) -> Result<ExecutionOutput, ExecutionError> {
+        if !self.running {
+            return Ok(self.output());
+        }
+        self.running = false;
+        if let Some(stop) = self.stop.clone() {
+            self.store
+                .set_fuel(self.limits.max_fuel)
+                .map_err(|error| ExecutionError::Setup(error.to_string()))?;
+            stop.typed::<(), ()>(&self.store)
+                .map_err(|error| ExecutionError::Setup(error.to_string()))?
+                .call(&mut self.store, ())
+                .map_err(map_runtime_error)?;
+            self.record_fuel()?;
+        }
+        Ok(self.output())
+    }
+
+    fn record_fuel(&mut self) -> Result<(), ExecutionError> {
+        let remaining = self
+            .store
+            .get_fuel()
+            .map_err(|error| ExecutionError::Setup(error.to_string()))?;
+        self.fuel_consumed = self
+            .fuel_consumed
+            .saturating_add(self.limits.max_fuel.saturating_sub(remaining));
+        Ok(())
+    }
+}
+
+/// Execute a verified release once, optionally delivering a bounded batch
+/// of events before collecting output.
 pub(crate) fn execute_inner(
     release: &SignedRelease,
     trusted_key: &PublisherPublicKey,
@@ -223,41 +371,47 @@ pub(crate) fn execute_inner(
     limits: ExecutionLimits,
     events: &[&str],
 ) -> Result<ExecutionOutput, ExecutionError> {
-    // 1. Cryptographic verification first: no parsing of unverified bytes.
     verify_release_artifact(release, trusted_key, wasm)?;
+    super::ensure_supported_capabilities(release)?;
+    let mut session = start_verified_inner(wasm, limits, Some(events))?;
+    for event_json in events {
+        session.dispatch_event(event_json)?;
+    }
+    Ok(session.output())
+}
 
-    // 2. Structural scan before compilation.
+/// Create a live guest instance after the caller has verified the release
+/// and artifact against an independently trusted key and, where required,
+/// an app-specific pin.
+pub(crate) fn start_verified_inner(
+    wasm: &[u8],
+    limits: ExecutionLimits,
+    initial_events: Option<&[&str]>,
+) -> Result<GuestSession, ExecutionError> {
     scan_module_shape(wasm)?;
 
-    // 3. Engine: strict enforced limits + fuel metering (an instruction
-    //    budget, never a wall-clock deadline).
     let mut config = Config::default();
     config.consume_fuel(true);
     config.enforced_limits(EnforcedLimits::strict());
     let engine = Engine::new(&config);
     let module = Module::new(&engine, wasm)
         .map_err(|error| ExecutionError::InvalidModule(error.to_string()))?;
-
-    // 4. Exact import/export contract.
     check_imports(&module)?;
     let has_event_group = check_exports(&module)?;
 
-    // 5. Event preconditions (cheap checks before any instantiation).
-    if events.len() > limits.max_events {
-        return Err(ExecutionError::EventRejected(format!(
-            "{} events exceed the {} event budget",
-            events.len(),
-            limits.max_events
-        )));
-    }
-    if !events.is_empty() && !has_event_group {
-        return Err(ExecutionError::EventDeliveryUnavailable);
+    if let Some(events) = initial_events {
+        if events.len() > limits.max_events {
+            return Err(ExecutionError::EventRejected(format!(
+                "{} events exceed the {} event budget",
+                events.len(),
+                limits.max_events
+            )));
+        }
+        if !events.is_empty() && !has_event_group {
+            return Err(ExecutionError::EventDeliveryUnavailable);
+        }
     }
 
-    // 6. Store, linker, instantiation. The module-level start section was
-    //    rejected above, so `start()` performs no guest code beyond
-    //    instance initialization (memory pre-sizing goes through the
-    //    store limiter).
     let state = HostState::new(limits.clone());
     let mut store = Store::new(&engine, state);
     store
@@ -276,94 +430,46 @@ pub(crate) fn execute_inner(
         .func_wrap(HOST_IMPORT_MODULE, IMPORT_FRAME_SUBMIT, host_frame_submit)
         .map_err(|error| ExecutionError::Setup(error.to_string()))?;
 
-    let instance_pre = linker
+    let instance = linker
         .instantiate(&mut store, &module)
-        .map_err(|error| ExecutionError::Instantiation(error.to_string()))?;
-    let instance = instance_pre
+        .map_err(|error| ExecutionError::Instantiation(error.to_string()))?
         .start(&mut store)
         .map_err(|error| ExecutionError::Instantiation(error.to_string()))?;
 
-    // 7. Invoke `mycelium_start`; nonzero status discards everything.
-    let start = expect_func(&store, &instance, EXPORT_START)?;
-    let start = start
+    let start = expect_func(&store, &instance, EXPORT_START)?
         .typed::<(), i32>(&store)
         .map_err(|error| ExecutionError::Setup(error.to_string()))?;
     let status = start.call(&mut store, ()).map_err(map_runtime_error)?;
+    let remaining = store
+        .get_fuel()
+        .map_err(|error| ExecutionError::Setup(error.to_string()))?;
+    let fuel_consumed = limits.max_fuel.saturating_sub(remaining);
     if status != 0 {
-        // Any UI/frame submitted before the failure is dropped with this
-        // error; no events are dispatched.
         return Err(ExecutionError::StartFailed { status });
     }
 
-    // 8. Deliver events through the complete event-delivery group:
-    //    validate → mycelium_alloc → bounds-checked write →
-    //    mycelium_event → mycelium_dealloc.
-    if !events.is_empty() {
-        let memory = expect_memory(&store, &instance)?;
-        let alloc = expect_func(&store, &instance, EXPORT_ALLOC)?
-            .typed::<(i32,), i32>(&store)
-            .map_err(|error| ExecutionError::Setup(error.to_string()))?;
-        let event = expect_func(&store, &instance, EXPORT_EVENT)?
-            .typed::<(i32, i32), ()>(&store)
-            .map_err(|error| ExecutionError::Setup(error.to_string()))?;
-        let dealloc = expect_func(&store, &instance, EXPORT_DEALLOC)?
-            .typed::<(i32, i32), ()>(&store)
-            .map_err(|error| ExecutionError::Setup(error.to_string()))?;
+    let memory = expect_memory(&store, &instance)?;
+    let event_functions = if has_event_group {
+        Some((
+            expect_func(&store, &instance, EXPORT_ALLOC)?,
+            expect_func(&store, &instance, EXPORT_EVENT)?,
+            expect_func(&store, &instance, EXPORT_DEALLOC)?,
+        ))
+    } else {
+        None
+    };
+    let stop = match instance.get_export(&store, EXPORT_STOP) {
+        Some(Extern::Func(func)) => Some(func),
+        _ => None,
+    };
 
-        for event_json in events {
-            // Size cap + schema + target vetting against the *current*
-            // UI (the guest may have replaced it during earlier events).
-            {
-                let controls = &store.data().controls;
-                schema::parse_and_validate_event(event_json, controls)
-                    .map_err(ExecutionError::EventRejected)?;
-            }
-            let len = i32::try_from(event_json.len()).map_err(|_| {
-                ExecutionError::EventRejected("event does not fit guest address space".into())
-            })?;
-            let ptr = alloc.call(&mut store, (len,)).map_err(map_runtime_error)?;
-            // Bounds-checked write into guest memory.
-            {
-                let data = memory.data_mut(&mut store);
-                let start = usize::try_from(ptr).map_err(|_| {
-                    ExecutionError::EventRejected(
-                        "mycelium_alloc returned a negative pointer".into(),
-                    )
-                })?;
-                let end = start.checked_add(event_json.len()).ok_or_else(|| {
-                    ExecutionError::EventRejected("allocation range overflows".into())
-                })?;
-                let slot = data.get_mut(start..end).ok_or_else(|| {
-                    ExecutionError::EventRejected(
-                        "mycelium_alloc returned an out-of-bounds pointer".into(),
-                    )
-                })?;
-                slot.copy_from_slice(event_json.as_bytes());
-            }
-            event
-                .call(&mut store, (ptr, len))
-                .map_err(map_runtime_error)?;
-            dealloc
-                .call(&mut store, (ptr, len))
-                .map_err(map_runtime_error)?;
-        }
-    }
-
-    // 9. Collect bounded output.
-    let fuel_consumed = limits
-        .max_fuel
-        .checked_sub(
-            store
-                .get_fuel()
-                .map_err(|error| ExecutionError::Setup(error.to_string()))?,
-        )
-        .unwrap_or(limits.max_fuel);
-    let state = store.into_data();
-    Ok(ExecutionOutput {
-        status: 0,
-        logs: state.logs,
-        ui: state.ui,
-        frame: state.frame,
+    Ok(GuestSession {
+        store,
+        memory,
+        event_functions,
+        stop,
+        limits,
         fuel_consumed,
+        running: true,
     })
 }

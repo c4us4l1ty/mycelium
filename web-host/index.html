@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mycelium Web Host — experimental</title>
+  <link rel="stylesheet" href="host.css">
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">MYCELIUM · EXPERIMENTAL WEB HOST</p>
+      <h1>Open a signed release</h1>
+      <p>Runs compatible WebAssembly locally in a disposable worker. A publisher signature identifies bytes, not whether an app is safe.</p>
+    </header>
+    <form id="launch-form">
+      <label>Release directory HTTPS URL
+        <input id="origin" type="url" inputmode="url" autocomplete="url" required placeholder="https://publisher.example/apps/demo/">
+      </label>
+      <div class="row">
+        <label>Trusted app ID
+          <input id="app-id" type="text" required autocomplete="off" placeholder="publisher.demo">
+        </label>
+        <label>Trusted publisher key ID
+          <input id="key-id" type="text" required autocomplete="off" spellcheck="false" placeholder="64-character SHA-256 fingerprint">
+        </label>
+      </div>
+      <div class="row">
+        <button id="launch" type="submit">Verify and launch</button>
+        <button id="cancel-launch" type="button" hidden>Cancel transfer</button>
+      </div>
+      <p class="hint">Enter the app ID and key fingerprint from a source independent of the release directory. Do not trust a key merely because it was downloaded beside the app.</p>
+    </form>
+    <section id="status" role="status" aria-live="polite">No app is running.</section>
+    <dialog id="network-consent" aria-labelledby="network-consent-title">
+      <form method="dialog">
+        <h2 id="network-consent-title">Network access request</h2>
+        <p id="network-consent-description"></p>
+        <ul id="network-consent-origins"></ul>
+        <p>Requests omit cookies and ambient credentials, use browser CORS, and reject redirects. The app can still send data in request bodies or explicit Bearer headers.</p>
+        <div class="row">
+          <button type="submit" value="deny">Cancel launch</button>
+          <button type="submit" value="allow">Allow for this launch</button>
+        </div>
+      </form>
+    </dialog>
+    <section id="app" aria-label="Guest application" hidden>
+      <h2 id="app-title"></h2>
+      <div id="app-ui"></div>
+      <canvas id="app-frame" hidden aria-label="Guest graphics output"></canvas>
+    </section>
+    <footer>Experimental reference implementation. Scoped, credential-free HTTPS requests are an opt-in browser capability; persistent storage is unavailable. Browser workers and Wasm are not a production security boundary.</footer>
+  </main>
+  <script type="module" src="host.js"></script>
+</body>
+</html>

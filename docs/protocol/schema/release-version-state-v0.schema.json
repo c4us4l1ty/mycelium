@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mycelium:release-version-state:v0:schema",
+  "title": "Mycelium accepted release-version floor v0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "app_id", "version", "release_hash"],
+  "properties": {
+    "format": { "const": "mycelium.release-version-state.v0" },
+    "app_id": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 64,
+      "description": "Canonical Semantic Versioning version accepted by the Rust verifier."
+    },
+    "release_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

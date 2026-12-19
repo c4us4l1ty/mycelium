@@ -8,7 +8,8 @@
     { "$ref": "#/$defs/pointer" },
     { "$ref": "#/$defs/key" },
     { "$ref": "#/$defs/text_input" },
-    { "$ref": "#/$defs/lifecycle" }
+    { "$ref": "#/$defs/lifecycle" },
+    { "$ref": "#/$defs/network_response" }
   ],
   "$defs": {
     "base": {
@@ -129,6 +130,23 @@
             "abi": { "const": "mycelium.event.v0" },
             "type": { "const": "lifecycle" },
             "state": { "enum": ["focus", "blur", "suspend", "resume"] }
+          }
+        }
+      ]
+    },
+    "network_response": {
+      "allOf": [
+        { "$ref": "#/$defs/base" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "request_id", "status", "body"],
+          "properties": {
+            "abi": { "const": "mycelium.event.v0" },
+            "type": { "const": "network_response" },
+            "request_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
+            "status": { "type": "integer", "minimum": 0, "maximum": 599 },
+            "body": { "type": "string", "maxLength": 2048, "description": "UTF-8 response text, capped at 2 KiB by the browser profile." }
           }
         }
       ]

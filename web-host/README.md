@@ -1,0 +1,64 @@
+# Experimental browser host (ABI v0)
+
+This is an early website/subdomain launch path for releases built by Mycelium. It is static HTML/JavaScript with no third-party runtime dependencies. It is a testable prototype, not a production host or security certification.
+
+## Serve and launch
+
+Serve this directory over HTTPS (or `http://localhost` during local development). Open `launcher.html` to search and save user-chosen shortcuts to developer origins; opening a shortcut goes to `index.html` and still requires an independently trusted key fingerprint before launch. The shortcut list is local browser convenience data, not trusted publisher state or an app catalog. A release origin must expose `release.json`, `publisher.public.json`, and the signed artifact path. It may be on another origin only if that server allows CORS GET requests from the host page's origin; redirects are rejected. The release origin is never treated as a trust anchor.
+
+Open `index.html` and supply:
+
+- the release directory URL;
+- the app ID; and
+- the publisher key ID obtained independently, for example by comparing `mycelium fingerprint --key publisher.public.json` through a trusted channel.
+
+A developer page can link to a compatible host, or embed it in an iframe, with the same values in query parameters:
+
+```html
+<iframe
+  title="Demo app"
+  src="https://host.example/web-host/?origin=https%3A%2F%2Fpublisher.example%2Fapps%2Fdemo%2F&amp;appId=studio.demo&amp;keyId=TRUSTED_64_CHARACTER_KEY_ID"
+  sandbox="allow-scripts allow-same-origin"
+  referrerpolicy="no-referrer"></iframe>
+```
+
+The iframe example assumes the host is served from an origin different from its embedding page (for example, `runtime.example.com` embedded by `publisher.example.com`). The `allow-same-origin` sandbox token is needed by some browsers for the host's dedicated Worker; do not use this combination when the host and parent are same-origin, because the parent could undo the sandbox. For a self-hosted experience, put these static host files on a separate developer-controlled host/subdomain and set a restrictive response-header CSP. Adapt `connect-src` to the exact release/API origins and `frame-ancestors` to the exact embedding site; do not use a broad wildcard. The app must still be fetched at launch. The browser host has no persistent app cache.
+
+### Self-host deployment headers
+
+Set headers at the **host origin** (not in guest HTML). Replace the example origins with exact values; if a CDN or reverse proxy serves this host, configure and verify the headers there too:
+
+```http
+Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; connect-src 'self' https://publisher.example https://api.example; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors https://www.publisher.example; form-action 'self'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+Permissions-Policy: camera=(), microphone=(), geolocation=(), usb=(), payment=()
+```
+
+`'wasm-unsafe-eval'` is needed by browsers that enforce CSP on WebAssembly compilation; omit unused origins, never use `*`, and keep the host/runtime on a distinct origin from the publisher's page. The publisher page should separately allow only the host origin in its `frame-src` policy. The supplied iframe's sandbox deliberately has no top-navigation or popup permissions. Test the exact headers, browser versions, and CDN behavior before deployment; the test fixture covers only its Chromium/CSP setup. A visible **Cancel transfer** action aborts an in-progress release fetch; the worker is not created until descriptor, key, and complete artifact verification succeed. Offline starts and interrupted transfers fail closed.
+
+## What it checks and runs
+
+- Bounds release/key/artifact responses; refuses redirects and non-HTTPS release origins.
+- Rejects duplicate JSON object keys, unknown release fields, unsafe artifact paths, and unsupported targets. It supports only the browser-profile `network_egress` capability; local storage and unknown capabilities are denied.
+- Checks an independently supplied `(app_id, key_id)` pin, hashes the public key and artifact, and verifies the canonical release payload with WebCrypto Ed25519 before guest compilation.
+- Rejects Wasm start sections and unknown imports/exports. Runs the guest in a dedicated Web Worker; applies a 5-second per-call termination timer and bounded log/UI/frame output.
+- Renders only validated text/buttons/inputs via DOM APIs (never guest HTML) and displays copied RGBA frames.
+
+## Explicit limitations
+
+The worker applies a constrained core-Wasm binary check for exact ABI v0 import/export signatures and requires one non-shared 32-bit memory with a declared maximum no greater than 64 MiB. Unsupported type declarations, memory64/shared memory, and unbounded memories are rejected. This parser is an initial implementation and still needs differential/fuzz testing against the native host and toolchain matrix. The Web Worker is a responsiveness boundary, not a substitute for browser/process isolation; table growth is not separately capped, and this host does not enforce a Wasm fuel budget, session-wide event-rate policy, hardware rollback state, publisher key transitions, or revocation freshness. Calls that exceed its wall-time timer cause worker termination, but browser scheduling can affect the observed time. WebCrypto Ed25519 support is browser-dependent and unsupported browsers fail closed.
+
+The browser host stores a best-effort SemVer high-water mark in the host origin's local browser storage and rejects lower signed versions after a newer release was verified. This is not rollback-resistant trust storage: the user, same-origin scripts, developer tools, browser profile restore/reset, or another host origin can edit, clear, or bypass it. It is not a hardware counter, and it is not proof that a release is safe. The browser host supports a narrowly scoped experimental HTTPS request capability; the native Rust host still denies it. Each launch asks for consent to the signed origin list. The Worker permits only GET/POST, JSON POST bodies, no cookies or ambient credentials, CORS fetches, no redirects, a 5-second timeout, 64 KiB request bodies, 2 KiB response bodies, four concurrent requests, and 30 requests per minute. Responses are delivered as `network_response` guest events. This does not prevent a publisher from intentionally transmitting data in request bodies or app-supplied Bearer headers, guarantee DNS answers stay public, or make arbitrary credentials safe to enter. The current UI does not provide a secure password widget. Local storage, discovery, peer transfer, relay, persistent pinning, native launcher integration, and mobile support remain unsupported. A valid publisher signature proves the signed bytes came from the corresponding key; it does not establish that the app is safe. Do not use this prototype to run untrusted production apps or enter credentials.
+
+## Tests
+
+```sh
+npm test --prefix web-host
+cd web-host
+npm ci
+npx playwright install chromium
+npm run test:e2e
+```
+
+The Node tests cover canonicalization, Ed25519 signatures, guest Worker execution, ABI imports/exports, memory limits, UI validation, and scoped network failure/denial behavior. The Playwright test builds a signed test release, invokes the Mycelium CLI `publish` command to stage it into a developer-webroot fixture, and launches a real Chromium instance against self-signed test-only HTTPS origins. It verifies the published release through launcher and cross-origin website iframe flows, exercises CORS-backed JSON login and capability denial before artifact transfer, checks CSP frame-ancestor allow/deny behavior and omission of ambient cookies, ensures guest HTML is rendered only as text, measures cold-start and transferred bytes, rejects a tampered artifact before worker startup, and verifies interrupted transfer, stale-version rollback, offline launch, and HTTP 503 failures all stop before guest execution. It also confirms that merely saving a shortcut causes no publisher fetch. CI feeds the compiled Rust SDK fixture through the browser Worker profile with a 64 MiB Wasm memory maximum. This is conformance evidence for the test fixture and Chromium configuration only—not a production domain deployment, production-browser certification, secure rollback state, or security review.

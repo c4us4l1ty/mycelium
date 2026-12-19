@@ -26,7 +26,9 @@
 //!
 //! Execution runs under a finite fuel budget (metered Wasm instructions
 //! — not a wall-clock deadline) and store resource limits (memory and
-//! table budgets). [`ExecutionError::StartFailed`] means a nonzero
+//! table budgets). Signed releases requesting network egress or persistent
+//! storage are rejected before guest execution because ABI v0 does not yet
+//! provide those imports. [`ExecutionError::StartFailed`] means a nonzero
 //! `mycelium_start` status: all UI and frame output submitted before the
 //! failure is discarded and no events are dispatched.
 //!
@@ -38,6 +40,11 @@
 //! event payloads), enforces byte budgets from `mycelium_core`, and
 //! returns it as plain data. It never renders output and never treats
 //! guest data as HTML or any other markup.
+//!
+//! [`GuestSession`] keeps one verified Wasmi instance alive across event
+//! calls. Each guest entrypoint has its own fuel budget; a UI host must
+//! apply a separate event-rate policy and render the returned data through
+//! trusted widgets.
 
 mod error;
 mod executor;
@@ -47,10 +54,104 @@ mod schema;
 mod state;
 
 pub use error::ExecutionError;
+pub use executor::GuestSession;
 pub use limits::ExecutionLimits;
 pub use output::{ExecutionOutput, SubmittedFrame};
 
-use mycelium_core::{PublisherPublicKey, SignedRelease};
+use mycelium_core::{
+    verify_artifact, verify_pinned_release_artifact, verify_trust_state_release, CapabilityRequest,
+    PublisherPublicKey, PublisherTrustPin, PublisherTrustState, SignedRelease,
+};
+use mycelium_trust_store::{OsTrustStore, TrustStoreError};
+
+fn ensure_supported_capabilities(release: &SignedRelease) -> Result<(), ExecutionError> {
+    if release.payload.capabilities.is_empty() {
+        return Ok(());
+    }
+    let names = release
+        .payload
+        .capabilities
+        .iter()
+        .map(|capability| match capability {
+            CapabilityRequest::NetworkEgress { .. } => "network_egress",
+            CapabilityRequest::LocalStorage { .. } => "local_storage",
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(ExecutionError::UnsupportedCapabilities {
+        capabilities: names,
+    })
+}
+
+/// Verify the app-specific publisher pin and artifact, then start one live
+/// guest instance using default execution limits.
+///
+/// The caller must obtain `pin` through a trusted channel. Static pins do
+/// not provide key-rotation or rollback policy; use protected trust-state
+/// storage when those properties are required.
+pub fn start_pinned_session(
+    release: &SignedRelease,
+    pin: &PublisherTrustPin,
+    trusted_key: &PublisherPublicKey,
+    wasm: &[u8],
+) -> Result<GuestSession, ExecutionError> {
+    start_pinned_session_with_limits(release, pin, trusted_key, wasm, ExecutionLimits::default())
+}
+
+/// Like [`start_pinned_session`] with explicit per-entrypoint limits.
+pub fn start_pinned_session_with_limits(
+    release: &SignedRelease,
+    pin: &PublisherTrustPin,
+    trusted_key: &PublisherPublicKey,
+    wasm: &[u8],
+    limits: ExecutionLimits,
+) -> Result<GuestSession, ExecutionError> {
+    verify_pinned_release_artifact(release, pin, trusted_key, wasm)?;
+    ensure_supported_capabilities(release)?;
+    executor::start_verified_inner(wasm, limits, None)
+}
+
+/// Verify a release against caller-maintained app trust state and its active
+/// publisher key, verify the exact artifact bytes, then start one guest.
+///
+/// `state` is not self-authenticating. Callers must store and advance it
+/// atomically in a trusted location. This function does not provide
+/// rollback-resistant persistence or release-version rollback policy.
+pub fn start_trust_state_session(
+    release: &SignedRelease,
+    state: &PublisherTrustState,
+    trusted_key: &PublisherPublicKey,
+    wasm: &[u8],
+) -> Result<GuestSession, ExecutionError> {
+    verify_trust_state_release(release, state, trusted_key)?;
+    verify_artifact(release, wasm)?;
+    ensure_supported_capabilities(release)?;
+    executor::start_verified_inner(wasm, ExecutionLimits::default(), None)
+}
+
+/// Load the app's trust state from the operating-system credential store,
+/// verify the release and artifact, then start a guest session.
+///
+/// The OS store is not a hardware monotonic counter and does not protect
+/// against same-user malware, administrator access, or credential-store
+/// restoration. Release-version rollback is not enforced by this API.
+pub fn start_os_trust_state_session(
+    release: &SignedRelease,
+    trusted_key: &PublisherPublicKey,
+    wasm: &[u8],
+) -> Result<GuestSession, ExecutionError> {
+    let store = OsTrustStore::default();
+    let state = store
+        .load(&release.payload.app.id)
+        .map_err(|error: TrustStoreError| ExecutionError::Setup(error.to_string()))?
+        .ok_or_else(|| {
+            ExecutionError::Setup(format!(
+                "no OS-backed trust state initialized for app `{}`",
+                release.payload.app.id
+            ))
+        })?;
+    start_trust_state_session(release, &state, trusted_key, wasm)
+}
 
 /// Verify `release` against `trusted_key` and its artifact bytes, then
 /// execute the guest with default [`ExecutionLimits`] and no events.

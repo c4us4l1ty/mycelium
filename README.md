@@ -6,22 +6,57 @@ Mycelium is being built as a protocol, developer toolchain, and compatible host 
 
 The Rust workspace currently provides:
 
-- `mycelium-core`: v0 release metadata, canonical payload hashing, Ed25519 signing and verification, artifact checks, static publisher pins, signed key-transition proofs, and local trust-state validation/advancement.
-- `mycelium` CLI: `init`, `keygen`, `build`, `verify`, `pin`, `fingerprint`, `transition`, `verify-transition`, `trust-state-init`, and `trust-state-advance` for existing projects and publisher trust workflows. It runs only a developer-configured build command; it does not generate app source. `verify` can check a signature and artifact against no pin, an independently trusted `--pin`, or `--state`. An unpinned check does not establish publisher identity; local trust state is not protected against tampering or rollback by this CLI and does not enforce release-version rollback.
+- `mycelium-core`: v0 release metadata, canonical payload hashing, Ed25519 signing and verification, artifact checks, static publisher pins, signed key-transition proofs, local trust-state validation/advancement, and an optional SemVer release-version floor policy.
+- `mycelium-trust-store`: a persistent OS credential-store backend for app trust state, using the open-source `keyring` project (macOS Keychain, Windows Credential Manager, and Linux Secret Service). It is not a hardware monotonic counter and cannot prevent rollback after credential-store reset/restore or compromise of the user's OS account.
+- `mycelium` CLI: `init`, `keygen`, `build`, `publish`, `run`, `verify`, `pin`, `fingerprint`, `transition`, `verify-transition`, `trust-state-init`, `trust-state-advance`, `trust-store-init`, and `trust-store-advance` for existing projects and publisher trust workflows. It runs only a developer-configured build command; it does not generate app source. `publish` verifies a built release against its included public key and copies it atomically to a new local web-root or mounted publisher directory; it does not upload to a remote service or establish independent publisher trust. `run --origin https://…/` fetches a direct static release over HTTPS into bounded transient staging, checks publisher trust and release signature before fetching the artifact, streams and hashes the artifact to disk under its signed size limit, and does not persist a cache. `run --release-state <file>` optionally enforces a SemVer rollback floor after authenticating the release and verifying its artifact. `verify` can check a signature and artifact against no pin, an independently trusted `--pin`, or a `--state` file; `verify --release-state <file>` requires `--pin` or `--state` and checks/updates the optional SemVer floor. An unpinned check does not establish publisher identity; release-version rollback is not enforced unless a release-state file is explicitly supplied.
 - `mycelium-sdk` (Rust) and `sdk/c`: initial guest-side declarations and checked convenience wrappers for the proposed host ABI.
-- `mycelium-host`: an isolated Wasmi ABI v0 executor with module/import/export checks, fuel and resource limits, bounded event delivery, and native contract tests. It returns validated UI JSON/frame bytes as untrusted data; it does not render them.
-- `docs/protocol`: initial release, ABI, publisher key-transition, and local trust-state proposals/schemas.
+- `mycelium-host`: an isolated Wasmi ABI v0 executor with module/import/export checks, fuel and resource limits, app-pin- or trust-state-bound startup, and a live guest session that accepts events without restarting the Wasm instance.
+- `mycelium-desktop-host`: an experimental native shell using the open-source egui/eframe toolkit. It loads a local release directory, checks its publisher key against a separately supplied pin, trust-state file, or OS credential-store state, optionally checks and atomically updates a caller-maintained release-version floor, runs the live session, renders structured UI through trusted widgets, and displays bounded RGBA frames. File trust-state mode is not protected; OS credential-store mode is not rollback-proof against credential-store restore or OS-account compromise.
+- `web-host/`: experimental static browser launcher/host prototypes. The launcher supports search and user-saved shortcuts to developer-controlled origins; the host independently pins an app/key, verifies signed releases and artifact hashes before loading, checks ABI v0 signatures and a declared 64 MiB memory ceiling, runs WebAssembly in a worker, and renders validated UI/frame output. It implements an opt-in, narrowly scoped HTTPS request profile with CORS, no ambient cookies, redirects rejected, bounded request/response rates and sizes, and per-launch consent. Launch transfers are cancellable; a mutable browser-local SemVer floor rejects stale releases. Real Chromium CI tests cover cross-origin launch/embedding, CSP parent policy, the mock API flow, cold transfers, interruption, rollback, offline, and 503 behavior. This remains a prototype, not a production security boundary: local storage is not secure rollback protection, and CPU/table/host-call controls, production deployment, revocation, and independent security review remain incomplete.
+- `docs/protocol`: initial release, ABI, publisher key-transition, local trust-state, and experimental release-version-state proposals/schemas.
 
-This is **not yet a complete Mycelium product or production host**. The executor verifies a release against a caller-supplied key, but callers must separately enforce app-specific pinning and protected key-transition/rollback policy before execution. There is no integrated launcher or verify-to-execution workflow, renderer, ledger adapter, discovery/transport, network capability enforcement, revocation/recovery, or protected host trust store. End-to-end app integration and broader conformance testing remain unfinished. CI runs the workspace suite, builds the Rust guest SDK for `wasm32-unknown-unknown`, and checks the C/C++ native wrappers. No sample app has been created; existing developer apps are not modified.
+This is **not yet a complete Mycelium product or production host**. The desktop host itself consumes a local release directory; the CLI can fetch a direct static HTTPS origin into transient staging, but peer transport, discovery, mirrors, and offline caching are not implemented. OS credential-store-backed publisher trust state is available, but it is not a hardware monotonic counter and store reset/restore or OS-account compromise can roll trust back. Optional release-version state can reject SemVer downgrades, but an ordinary file can itself be edited, deleted, or restored from backup; rollback protection requires a protected monotonic store. The native reference host currently rejects signed releases requesting network egress or persistent storage. The experimental browser host now has an opt-in, scoped HTTPS network profile, but persistent storage, revocation/recovery, and broader app distribution are not implemented. Guest entrypoints run synchronously under fuel limits, which are not wall-clock deadlines; host UI event-rate policy remains a caller responsibility. CI runs the workspace suite, builds and executes test-only Rust and C++ guest fixtures through the native host, builds the Rust guest SDK for `wasm32-unknown-unknown`, and checks the C/C++ native wrappers. No sample app has been created; existing developer apps are not modified.
 
 ## Developer workflow (intended)
 
 1. In an existing app repository, run `mycelium init` and configure its existing build command and Wasm artifact path.
-2. Integrate the Mycelium SDK/ABI into that app.
+2. Integrate the Mycelium SDK/ABI into that app. Optionally set `release_origins` in the generated `mycelium.json` project config to a list of canonical HTTPS release-directory URLs, for example `["https://publisher.example/apps/demo/"]`; this list is included in the signature and hosts must reject launches from unlisted directories. Omit the field (or leave it empty) for legacy-compatible, unbound releases.
 3. Run the configured project build through `mycelium build`, which validates the module and emits `dist/mycelium/` containing a signed release descriptor, publisher public key, and Wasm artifact. The release directory must not already exist: output is staged and published as a complete directory, and existing output is not overwritten.
-4. Publish that release directory at a developer-controlled origin. Hosts will resolve and verify it at launch; they do not install a separate per-app OS package.
+4. Publish the release directory at a developer-controlled HTTPS origin. For a locally mounted web root or sync folder, `mycelium publish --release-dir dist/mycelium --destination /srv/www/apps/demo/v0.1.0 --origin https://publisher.example/apps/demo/v0.1.0/` validates the release/artifact and atomically stages a new directory. This does not perform a remote upload; use the publisher's storage/deployment mechanism to place that directory at the advertised origin. Discovery, peer transfer, and publisher catalogs are not implemented; the current fetch path uses a direct origin URL.
+5. Build the experimental host and invoke it through `mycelium run`. The CLI requires an explicit host binary and one trust source. Local mode requires `--release` and a key; HTTPS mode uses `--origin` and fetches the publisher key from that origin unless `--key` is supplied. It never auto-trusts the downloaded key.
 
-The current target is `wasm32-unknown-unknown` with ABI `mycelium.host.v0`. The ABI and the host implementation are still under active design.
+   ```sh
+   cargo build -p mycelium-desktop-host
+   cargo run -p mycelium-cli -- run \
+     --release dist/mycelium/release.json \
+     --key dist/mycelium/publisher.public.json \
+     --host-binary target/debug/mycelium-desktop-host \
+     --pin /path/to/independently-trusted-pin.json
+   ```
+
+   To launch from a publisher-controlled static HTTPS directory instead of local files, replace `--release` with `--origin`. The directory must contain `release.json`, `publisher.public.json`, and the artifact path named in the signed descriptor. The CLI disables redirects, bounds each response, verifies the signature against the chosen trust source before fetching the artifact, and stages files temporarily until the host exits; it does not create a persistent cache.
+
+   ```sh
+   cargo run -p mycelium-cli -- run \
+     --origin https://publisher.example/apps/demo/ \
+     --host-binary target/debug/mycelium-desktop-host \
+     --pin /path/to/independently-trusted-pin.json
+   ```
+
+   Use `--state /path/to/trust-state.json` for caller-maintained state, or initialize OS credential-store-backed state once from an independently confirmed pin and choose `--os-trust-store`:
+
+   ```sh
+   mycelium trust-store-init --pin /path/to/independently-trusted-pin.json
+   cargo run -p mycelium-cli -- run \
+     --release dist/mycelium/release.json \
+     --key dist/mycelium/publisher.public.json \
+     --host-binary target/debug/mycelium-desktop-host \
+     --os-trust-store
+   ```
+
+   On key rotation, run `mycelium trust-store-advance --transition ... --previous-key ... --next-key ...` before launching the successor release. This uses the OS credential service, not a hardware monotonic counter; it cannot prevent rollback after store reset/restore or OS-account compromise. A `--state` file remains available for testing but is not protected.
+
+The current guest target is `wasm32-unknown-unknown` with ABI `mycelium.host.v0`. The ABI and compatible-host ecosystem are still under active development.
 
 ## Build and test
 
@@ -35,4 +70,4 @@ cargo run -p mycelium-cli -- --help
 cargo run --manifest-path /path/to/mycelium/Cargo.toml -p mycelium-cli -- init
 ```
 
-This sandbox currently has no Rust toolchain, so these commands are also configured in `.github/workflows/rust.yml`. The workflow compiles/tests the workspace and builds the Rust SDK for the Wasm target. No production-security claim is made by this initial implementation.
+This sandbox currently has no Rust toolchain, so these Cargo commands are configured in `.github/workflows/rust.yml`; the workflow also runs browser-host unit tests and a real Chromium HTTPS/CORS conformance fixture. That test is limited to generated local test origins and does not establish production-origin isolation or a security certification. See [`docs/mycelium-security-boundaries.md`](docs/mycelium-security-boundaries.md) for the intended threat boundaries and explicit non-goals. In particular, signatures are not malware detection, Wasm is not secrecy, the PDF host is not implemented, and the browser network demo is not Gmail/OAuth support.

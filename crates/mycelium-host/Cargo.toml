@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 mycelium-core = { path = "../mycelium-core" }
+mycelium-trust-store = { path = "../mycelium-trust-store" }
 wasmi = { version = "0.46", default-features = false, features = ["std"] }
 wasmparser = "0.228"
 serde = { version = "1", features = ["derive"] }

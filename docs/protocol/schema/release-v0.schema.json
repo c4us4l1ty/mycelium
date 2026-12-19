@@ -28,6 +28,18 @@
         "capabilities": {
           "type": "array",
           "items": { "$ref": "#/$defs/capability" }
+        },
+        "origins": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 9,
+            "pattern": "^https://[^/?#]+(?:/[^?#]*)?/$",
+            "description": "Canonical HTTPS release-directory URLs allowed to serve this release; implementations must validate URL canonicality."
+          }
         }
       }
     },

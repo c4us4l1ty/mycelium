@@ -1,20 +1,26 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
+use fs2::FileExt;
 use mycelium_core::{
-    advance_trust_state, artifact_sha256, sign_key_transition, sign_release, verify_artifact,
-    verify_key_transition, verify_pinned_release, verify_release, verify_trust_state_release,
-    AppIdentity, ArtifactDescriptor, CapabilityRequest, PublisherPublicKey, PublisherTrustPin,
-    PublisherTrustState, ReleasePayload, SignedKeyTransition, HOST_ABI, RELEASE_FORMAT,
-    TRUST_PIN_FORMAT,
+    advance_trust_state, artifact_sha256, next_release_version_state, sign_key_transition,
+    sign_release, verify_artifact, verify_artifact_commitment, verify_key_transition,
+    verify_pinned_release, verify_release, verify_trust_state_release, AppIdentity,
+    ArtifactDescriptor, CapabilityRequest, PublisherPublicKey, PublisherTrustPin,
+    PublisherTrustState, ReleasePayload, ReleaseVersionState, SignedKeyTransition, HOST_ABI,
+    RELEASE_FORMAT, TRUST_PIN_FORMAT,
 };
+use mycelium_trust_store::OsTrustStore;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use sha2::{Digest, Sha256};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tempfile::TempDir;
+use url::Url;
 use wasmparser::{
     CompositeInnerType, ExternalKind, Parser as WasmParser, Payload, TypeRef, ValType, Validator,
 };
@@ -24,6 +30,7 @@ const MAX_RELEASE_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 const MAX_PUBLISHER_KEY_RECORD_BYTES: usize = 16 * 1024;
 const MAX_TRUST_PIN_BYTES: usize = 16 * 1024;
 const MAX_TRUST_STATE_BYTES: usize = 16 * 1024;
+const MAX_RELEASE_VERSION_STATE_BYTES: usize = 16 * 1024;
 const MAX_KEY_TRANSITION_BYTES: usize = 64 * 1024;
 const MAX_PRIVATE_KEY_BYTES: usize = 32;
 const MAX_WASM_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
@@ -47,8 +54,12 @@ enum Commands {
     Keygen(KeygenArgs),
     /// Run the configured project build and produce a signed release directory.
     Build(BuildArgs),
+    /// Copy a verified release atomically to a local web root or mounted publisher directory.
+    Publish(PublishArgs),
+    /// Launch a local release or fetch a direct HTTPS origin through the experimental native host.
+    Run(RunArgs),
     /// Verify a signature, supplied publisher key, optional pin, and artifact.
-    /// Trust in the key or pin source must be established separately.
+    /// Trust in the key or pin source must be established separately; optional release state checks SemVer rollback.
     Verify(VerifyArgs),
     /// Create a non-overwriting app/key pin after independent fingerprint confirmation.
     Pin(PinArgs),
@@ -62,6 +73,10 @@ enum Commands {
     TrustStateInit(TrustStateInitArgs),
     /// Advance to a new, non-overwriting trust-state file after verifying a transition.
     TrustStateAdvance(TrustStateAdvanceArgs),
+    /// Initialize app trust state in the operating-system credential store from a trusted pin.
+    TrustStoreInit(TrustStoreInitArgs),
+    /// Apply the next authorized key transition to the operating-system credential store.
+    TrustStoreAdvance(TrustStoreAdvanceArgs),
 }
 
 #[derive(Debug, Args)]
@@ -93,6 +108,47 @@ struct BuildArgs {
 }
 
 #[derive(Debug, Args)]
+struct PublishArgs {
+    /// Existing release directory produced by `mycelium build`.
+    #[arg(long, default_value = "dist/mycelium")]
+    release_dir: PathBuf,
+    /// New destination directory on a local web root or mounted publisher storage. Must not exist.
+    #[arg(long)]
+    destination: PathBuf,
+    /// Optional public HTTPS directory URL corresponding to the destination; informational only.
+    #[arg(long)]
+    origin: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Existing local signed release descriptor.
+    #[arg(long, conflicts_with = "origin", required_unless_present = "origin")]
+    release: Option<PathBuf>,
+    /// HTTPS directory URL containing release.json, publisher.public.json, and the artifact.
+    #[arg(long, conflicts_with = "release", required_unless_present = "release")]
+    origin: Option<String>,
+    /// Optional publisher public-key record; remote mode fetches this from the origin if omitted.
+    #[arg(long, visible_alias = "publisher-key")]
+    key: Option<PathBuf>,
+    /// Explicit path to the experimental native host executable.
+    #[arg(long)]
+    host_binary: PathBuf,
+    /// Independently verified app/key pin.
+    #[arg(long, conflicts_with_all = ["state", "os_trust_store"])]
+    pin: Option<PathBuf>,
+    /// Caller-maintained trust-state file (not protected against local tampering or rollback).
+    #[arg(long, conflicts_with_all = ["pin", "os_trust_store"])]
+    state: Option<PathBuf>,
+    /// Use trust state stored in the OS credential service.
+    #[arg(long, conflicts_with_all = ["pin", "state"])]
+    os_trust_store: bool,
+    /// Optional caller-maintained SemVer rollback floor (local file can be rolled back).
+    #[arg(long)]
+    release_state: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 struct VerifyArgs {
     #[arg(long)]
     release: PathBuf,
@@ -104,6 +160,9 @@ struct VerifyArgs {
     /// Optional active app/key binding and transition state from a protected trust store.
     #[arg(long, conflicts_with = "pin")]
     state: Option<PathBuf>,
+    /// Optional caller-maintained SemVer release-version floor.
+    #[arg(long)]
+    release_state: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -176,6 +235,23 @@ struct TrustStateAdvanceArgs {
     out: PathBuf,
 }
 
+#[derive(Debug, Args)]
+struct TrustStoreInitArgs {
+    /// Pin whose publisher fingerprint was verified through an independent channel.
+    #[arg(long)]
+    pin: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct TrustStoreAdvanceArgs {
+    #[arg(long)]
+    transition: PathBuf,
+    #[arg(long)]
+    previous_key: PathBuf,
+    #[arg(long)]
+    next_key: PathBuf,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectConfig {
@@ -187,6 +263,8 @@ struct ProjectConfig {
     artifact: String,
     publisher_key: String,
     capabilities: Vec<CapabilityRequest>,
+    #[serde(default)]
+    release_origins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +279,8 @@ fn main() -> Result<()> {
         Commands::Init(args) => init(args),
         Commands::Keygen(args) => keygen(args),
         Commands::Build(args) => build(args),
+        Commands::Publish(args) => publish(args),
+        Commands::Run(args) => run(args),
         Commands::Verify(args) => verify(args),
         Commands::Pin(args) => pin(args),
         Commands::Fingerprint(args) => fingerprint(args),
@@ -208,6 +288,8 @@ fn main() -> Result<()> {
         Commands::VerifyTransition(args) => verify_transition(args),
         Commands::TrustStateInit(args) => trust_state_init(args),
         Commands::TrustStateAdvance(args) => trust_state_advance(args),
+        Commands::TrustStoreInit(args) => trust_store_init(args),
+        Commands::TrustStoreAdvance(args) => trust_store_advance(args),
     }
 }
 
@@ -236,6 +318,7 @@ fn init(args: InitArgs) -> Result<()> {
         artifact: args.artifact,
         publisher_key: ".mycelium/publisher.key".into(),
         capabilities: vec![],
+        release_origins: vec![],
     };
     let path = root.join(args.config);
     if path.exists() {
@@ -328,6 +411,7 @@ fn build(args: BuildArgs) -> Result<()> {
             sha256: artifact_sha256(&wasm),
         },
         capabilities: config.capabilities,
+        origins: (!config.release_origins.is_empty()).then_some(config.release_origins),
     };
     let (release, public_key) = sign_release(payload, &signing_key)?;
     let output = if args.out.is_absolute() {
@@ -345,6 +429,409 @@ fn build(args: BuildArgs) -> Result<()> {
     println!(
         "Publish this directory at a developer-controlled origin; the host loads it when launched."
     );
+    Ok(())
+}
+
+fn publish(args: PublishArgs) -> Result<()> {
+    let origin = args.origin.as_deref().map(parse_https_origin).transpose()?;
+    let source = if args.release_dir.is_absolute() {
+        args.release_dir
+    } else {
+        std::env::current_dir()?.join(args.release_dir)
+    };
+    let release: mycelium_core::SignedRelease = serde_json::from_slice(
+        &read_bounded(&source.join("release.json"), MAX_RELEASE_DESCRIPTOR_BYTES)
+            .context("reading release descriptor from publish directory")?,
+    )?;
+    let public_key: PublisherPublicKey = serde_json::from_slice(
+        &read_bounded(
+            &source.join("publisher.public.json"),
+            MAX_PUBLISHER_KEY_RECORD_BYTES,
+        )
+        .context("reading publisher key from publish directory")?,
+    )?;
+    verify_release(&release, &public_key)
+        .context("checking release signature and publisher-key self-consistency")?;
+    if let Some(selected_origin) = &origin {
+        ensure_release_origin_allowed(&release, selected_origin)
+            .context("checking signed release origin before publication")?;
+    }
+    let artifact_path = source.join(&release.payload.artifact.path);
+    let artifact = read_bounded(&artifact_path, MAX_WASM_ARTIFACT_BYTES)
+        .with_context(|| format!("reading artifact {}", artifact_path.display()))?;
+    verify_artifact(&release, &artifact).context("checking signed artifact commitment")?;
+
+    let destination = if args.destination.is_absolute() {
+        args.destination
+    } else {
+        std::env::current_dir()?.join(args.destination)
+    };
+    let published = publish_release_directory(&destination, &artifact, &release, &public_key)?;
+    println!(
+        "Published {}@{} to local directory {}",
+        release.payload.app.id,
+        release.payload.app.version,
+        published.display()
+    );
+    println!(
+        "Release digest: {}; publisher key: {}",
+        release.release_hash, public_key.key_id
+    );
+    if let Some(origin) = origin {
+        println!("Serve this directory at {}", origin);
+        println!("Publication checks passed against the included key; that key's identity still requires independent trust.");
+    } else {
+        println!("Publication checks passed against the included key; that key's identity still requires independent trust.");
+    }
+    Ok(())
+}
+
+fn run(args: RunArgs) -> Result<()> {
+    validate_run_trust_source(&args)?;
+    let prepared = prepare_run_inputs(&args)?;
+    let mut command = build_host_command(&args, &prepared.release_path, &prepared.key_path);
+    let status = command
+        .status()
+        .with_context(|| format!("starting native host {}", args.host_binary.display()))?;
+    if !status.success() {
+        bail!("native host exited with {status}");
+    }
+    // Keep the transient remote staging directory alive until the host exits.
+    drop(prepared);
+    Ok(())
+}
+
+fn validate_run_trust_source(args: &RunArgs) -> Result<()> {
+    let trust_sources = [
+        args.pin.is_some(),
+        args.state.is_some(),
+        args.os_trust_store,
+    ]
+    .into_iter()
+    .filter(|provided| *provided)
+    .count();
+    if trust_sources != 1 {
+        bail!("provide exactly one of --pin, --state, or --os-trust-store");
+    }
+    Ok(())
+}
+
+struct PreparedRunInputs {
+    release_path: PathBuf,
+    key_path: PathBuf,
+    _staging: Option<TempDir>,
+}
+
+fn prepare_run_inputs(args: &RunArgs) -> Result<PreparedRunInputs> {
+    if let Some(origin) = &args.origin {
+        stage_remote_release(origin, args)
+    } else {
+        let release_path = args
+            .release
+            .clone()
+            .context("provide --release or --origin")?;
+        let key_path = args
+            .key
+            .clone()
+            .context("local launch requires --key/--publisher-key")?;
+        Ok(PreparedRunInputs {
+            release_path,
+            key_path,
+            _staging: None,
+        })
+    }
+}
+
+fn build_host_command(args: &RunArgs, release_path: &Path, key_path: &Path) -> Command {
+    let mut command = Command::new(&args.host_binary);
+    command
+        .arg("--release")
+        .arg(release_path)
+        .arg("--key")
+        .arg(key_path);
+    if let Some(pin) = &args.pin {
+        command.arg("--pin").arg(pin);
+    } else if let Some(state) = &args.state {
+        command.arg("--state").arg(state);
+    } else {
+        command.arg("--os-trust-store");
+    }
+    if let Some(release_state) = &args.release_state {
+        command.arg("--release-state").arg(release_state);
+    }
+    command
+}
+
+fn stage_remote_release(origin: &str, args: &RunArgs) -> Result<PreparedRunInputs> {
+    let base = parse_https_origin(origin)?;
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .timeout_write(std::time::Duration::from_secs(10))
+        .build();
+
+    let release_url = origin_resource_url(&base, "release.json")?;
+    let release_bytes = fetch_bounded(&agent, &release_url, MAX_RELEASE_DESCRIPTOR_BYTES)?;
+    let release: mycelium_core::SignedRelease = serde_json::from_slice(&release_bytes)
+        .context("parsing remote signed release descriptor")?;
+    release.payload.validate()?;
+    ensure_release_origin_allowed(&release, &base)?;
+
+    let key_bytes = match args.key.as_deref() {
+        Some(path) => read_bounded(path, MAX_PUBLISHER_KEY_RECORD_BYTES)
+            .with_context(|| format!("reading publisher key {}", path.display()))?,
+        None => {
+            let key_url = origin_resource_url(&base, "publisher.public.json")?;
+            fetch_bounded(&agent, &key_url, MAX_PUBLISHER_KEY_RECORD_BYTES)?
+        }
+    };
+    let public_key: PublisherPublicKey =
+        serde_json::from_slice(&key_bytes).context("parsing remote publisher key")?;
+    verify_remote_trust(&release, &public_key, args)?;
+
+    let artifact_url = origin_resource_url(&base, &release.payload.artifact.path)?;
+    let artifact_limit = usize::try_from(release.payload.artifact.size)
+        .context("remote artifact size does not fit this host")?;
+
+    let staging = TempDir::new().context("creating transient remote-release staging directory")?;
+    let release_path = staging.path().join("release.json");
+    let key_path = staging.path().join("publisher.public.json");
+    write_new_file(&release_path, &release_bytes, 0o600)?;
+    write_new_file(&key_path, &key_bytes, 0o600)?;
+
+    let artifact_relative = Path::new(&release.payload.artifact.path);
+    let artifact_path = staging.path().join(artifact_relative);
+    if !artifact_path.starts_with(staging.path()) {
+        bail!("remote artifact path escapes transient staging directory");
+    }
+    if let Some(parent) = artifact_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let (artifact_size, artifact_digest) =
+        fetch_bounded_to_file(&agent, &artifact_url, artifact_limit, &artifact_path)?;
+    verify_artifact_commitment(&release, artifact_size, &artifact_digest)
+        .context("verifying streamed artifact size and digest")?;
+
+    Ok(PreparedRunInputs {
+        release_path,
+        key_path,
+        _staging: Some(staging),
+    })
+}
+
+fn verify_remote_trust(
+    release: &mycelium_core::SignedRelease,
+    public_key: &PublisherPublicKey,
+    args: &RunArgs,
+) -> Result<()> {
+    if let Some(path) = &args.pin {
+        let pin: PublisherTrustPin =
+            serde_json::from_slice(&read_bounded(path, MAX_TRUST_PIN_BYTES)?)?;
+        verify_pinned_release(release, &pin, public_key)?;
+    } else if let Some(path) = &args.state {
+        let state: PublisherTrustState =
+            serde_json::from_slice(&read_bounded(path, MAX_TRUST_STATE_BYTES)?)?;
+        verify_trust_state_release(release, &state, public_key)?;
+    } else {
+        let store = OsTrustStore::default();
+        let state = store
+            .load(&release.payload.app.id)
+            .context("loading OS-backed trust state before remote artifact fetch")?
+            .context("no OS-backed trust state initialized for remote app")?;
+        verify_trust_state_release(release, &state, public_key)?;
+    }
+    Ok(())
+}
+
+fn ensure_release_origin_allowed(
+    release: &mycelium_core::SignedRelease,
+    selected: &Url,
+) -> Result<()> {
+    if let Some(allowed_origins) = &release.payload.origins {
+        if !allowed_origins
+            .iter()
+            .any(|allowed| allowed == selected.as_str())
+        {
+            bail!("selected release origin is not authorized by the signed descriptor");
+        }
+    }
+    Ok(())
+}
+
+fn parse_https_origin(origin: &str) -> Result<Url> {
+    let mut base = Url::parse(origin).context("parsing HTTPS release origin")?;
+    if base.scheme() != "https"
+        || base.host_str().is_none()
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        bail!("release origin must be a plain HTTPS directory URL without credentials, query, or fragment");
+    }
+    if !base.path().ends_with('/') {
+        let path = format!("{}/", base.path());
+        base.set_path(&path);
+    }
+    Ok(base)
+}
+
+fn origin_resource_url(base: &Url, relative: &str) -> Result<Url> {
+    if relative.is_empty()
+        || relative.starts_with('/')
+        || relative.contains('\\')
+        || relative.contains(':')
+        || !relative
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte))
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        bail!("release resource path must be safe and relative");
+    }
+    let mut url = base.clone();
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("HTTPS origin cannot accept path segments"))?;
+        segments.pop_if_empty();
+        for segment in relative.split('/') {
+            segments.push(segment);
+        }
+    }
+    Ok(url)
+}
+
+fn fetch_bounded(agent: &ureq::Agent, url: &Url, limit: usize) -> Result<Vec<u8>> {
+    let response = agent
+        .get(url.as_str())
+        .call()
+        .with_context(|| format!("fetching {url}"))?;
+    if response.status() != 200 {
+        bail!("fetching {url} returned HTTP status {}", response.status());
+    }
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading response from {url}"))?;
+    if bytes.len() > limit {
+        bail!("response from {url} exceeds the {limit} byte limit");
+    }
+    Ok(bytes)
+}
+
+fn fetch_bounded_to_file(
+    agent: &ureq::Agent,
+    url: &Url,
+    limit: usize,
+    path: &Path,
+) -> Result<(u64, String)> {
+    let response = agent
+        .get(url.as_str())
+        .call()
+        .with_context(|| format!("fetching {url}"))?;
+    if response.status() != 200 {
+        bail!("fetching {url} returned HTTP status {}", response.status());
+    }
+    if let Some(content_length) = response.header("Content-Length") {
+        let declared = content_length
+            .parse::<u64>()
+            .context("invalid artifact Content-Length header")?;
+        if declared > limit as u64 {
+            bail!("artifact response declares {declared} bytes, above the {limit} byte limit");
+        }
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("creating staged artifact {}", path.display()))?;
+    let (size, digest) = copy_bounded_and_hash(response.into_reader(), &mut file, limit)
+        .with_context(|| format!("streaming bounded artifact from {url}"))?;
+    file.flush().context("flushing staged artifact")?;
+    file.sync_all().context("syncing staged artifact")?;
+    Ok((size, digest))
+}
+
+fn copy_bounded_and_hash<R: Read, W: Write>(
+    reader: R,
+    writer: &mut W,
+    limit: usize,
+) -> Result<(u64, String)> {
+    let limit_u64 = u64::try_from(limit).context("artifact size limit does not fit u64")?;
+    let mut reader = reader.take(limit_u64.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total
+            .checked_add(read as u64)
+            .context("streamed artifact size overflow")?;
+        if total > limit_u64 {
+            bail!("artifact stream exceeds the {limit} byte limit");
+        }
+        writer.write_all(&buffer[..read])?;
+        hasher.update(&buffer[..read]);
+    }
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
+fn update_release_version_state_file(
+    path: &Path,
+    release: &mycelium_core::SignedRelease,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).context("creating release-version-state directory")?;
+    let mut lock_name = path
+        .file_name()
+        .context("release-version-state path must name a file")?
+        .to_os_string();
+    lock_name.push(".lock");
+    let lock_path = parent.join(lock_name);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening release-version-state lock {}", lock_path.display()))?;
+    lock_file
+        .lock_exclusive()
+        .with_context(|| format!("locking release-version state {}", lock_path.display()))?;
+
+    let current = if path.exists() {
+        let bytes = read_bounded(path, MAX_RELEASE_VERSION_STATE_BYTES)?;
+        Some(serde_json::from_slice::<ReleaseVersionState>(&bytes)?)
+    } else {
+        None
+    };
+    let next = next_release_version_state(release, current.as_ref())?;
+    if current.as_ref() == Some(&next) {
+        return Ok(());
+    }
+    let mut bytes = serde_json::to_vec_pretty(&next)?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_RELEASE_VERSION_STATE_BYTES {
+        bail!("release-version state exceeds the {MAX_RELEASE_VERSION_STATE_BYTES} byte limit");
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .context("creating staged release-version-state file")?;
+    staged.write_all(&bytes)?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist(path)
+        .map_err(|error| error.error)
+        .context("atomically replacing release-version state")?;
     Ok(())
 }
 
@@ -370,6 +857,9 @@ fn verify(args: VerifyArgs) -> Result<()> {
     if pin.is_some() && state.is_some() {
         bail!("choose either --pin or --state, not both");
     }
+    if args.release_state.is_some() && pin.is_none() && state.is_none() {
+        bail!("--release-state requires an independently trusted --pin or active --state");
+    }
     if let Some(state) = &state {
         verify_trust_state_release(&release, state, &public_key)?;
     } else if let Some(pin) = &pin {
@@ -384,6 +874,9 @@ fn verify(args: VerifyArgs) -> Result<()> {
         .join(&release.payload.artifact.path);
     let artifact = read_bounded(&artifact_path, MAX_WASM_ARTIFACT_BYTES)?;
     verify_artifact(&release, &artifact)?;
+    if let Some(path) = &args.release_state {
+        update_release_version_state_file(path, &release)?;
+    }
     println!(
         "Verified {}@{}",
         release.payload.app.id, release.payload.app.version
@@ -396,11 +889,15 @@ fn verify(args: VerifyArgs) -> Result<()> {
             "The release matched active trust state at transition sequence {}.",
             state.sequence
         );
-        println!("Release rollback policy is not checked by this command.");
     } else {
         println!(
             "No app/key pin or trust state was supplied; publisher identity is not established by this command."
         );
+    }
+    if args.release_state.is_some() {
+        println!("The caller-maintained SemVer release floor was checked and updated.");
+    } else {
+        println!("Release-version rollback policy was not checked.");
     }
     Ok(())
 }
@@ -539,6 +1036,43 @@ fn trust_state_advance(args: TrustStateAdvanceArgs) -> Result<()> {
     Ok(())
 }
 
+fn trust_store_init(args: TrustStoreInitArgs) -> Result<()> {
+    let pin: PublisherTrustPin =
+        serde_json::from_slice(&read_bounded(&args.pin, MAX_TRUST_PIN_BYTES)?)?;
+    let state = OsTrustStore::default()
+        .initialize(&pin)
+        .context("initializing OS-backed trust state")?;
+    println!(
+        "Initialized OS-backed trust state for {} at transition sequence 0",
+        state.app_id
+    );
+    println!(
+        "This relies on the platform credential store; it is not a hardware rollback counter."
+    );
+    Ok(())
+}
+
+fn trust_store_advance(args: TrustStoreAdvanceArgs) -> Result<()> {
+    let transition: SignedKeyTransition =
+        serde_json::from_slice(&read_bounded(&args.transition, MAX_KEY_TRANSITION_BYTES)?)?;
+    let previous_key = read_publisher_key(&args.previous_key)?;
+    let next_key = read_publisher_key(&args.next_key)?;
+    let state = OsTrustStore::default()
+        .advance(
+            &transition.payload.app_id,
+            &transition,
+            &previous_key,
+            &next_key,
+        )
+        .context("advancing OS-backed trust state")?;
+    println!(
+        "Advanced OS-backed trust state for {} to sequence {}",
+        state.app_id, state.sequence
+    );
+    println!("Concurrent trust-state advances must be serialized by the caller.");
+    Ok(())
+}
+
 fn create_trust_pin(
     app_id: &str,
     public_key: &PublisherPublicKey,
@@ -581,6 +1115,7 @@ fn validate_project_config(config: &ProjectConfig) -> Result<()> {
             sha256: "0".repeat(64),
         },
         capabilities: config.capabilities.clone(),
+        origins: (!config.release_origins.is_empty()).then_some(config.release_origins.clone()),
     };
     placeholder.validate()?;
     Ok(())
@@ -927,7 +1462,12 @@ fn publish_release_directory(
     };
 
     let write_result = (|| -> Result<()> {
-        write_new_file(&staging.join("app.wasm"), wasm, 0o644)?;
+        let artifact_path = staging.join(&release.payload.artifact.path);
+        let artifact_parent = artifact_path
+            .parent()
+            .context("artifact path must name a file in the release directory")?;
+        fs::create_dir_all(artifact_parent)?;
+        write_new_file(&artifact_path, wasm, 0o644)?;
         let mut release_bytes = serde_json::to_vec_pretty(release)?;
         release_bytes.push(b'\n');
         write_new_file(&staging.join("release.json"), &release_bytes, 0o644)?;
@@ -960,6 +1500,243 @@ fn publish_release_directory(
 mod tests {
     use super::*;
 
+    fn test_payload() -> ReleasePayload {
+        ReleasePayload {
+            format: RELEASE_FORMAT.into(),
+            app: AppIdentity {
+                id: "studio.demo".into(),
+                name: "Demo".into(),
+                version: "0.1.0".into(),
+            },
+            abi: HOST_ABI.into(),
+            target: "wasm32-unknown-unknown".into(),
+            artifact: ArtifactDescriptor {
+                path: "app.wasm".into(),
+                media_type: "application/wasm".into(),
+                size: 8,
+                sha256: "a".repeat(64),
+            },
+            capabilities: vec![],
+            origins: None,
+        }
+    }
+
+    fn run_args(pin: Option<PathBuf>, state: Option<PathBuf>, os_trust_store: bool) -> RunArgs {
+        RunArgs {
+            release: Some("release dir/release.json".into()),
+            origin: None,
+            key: Some("keys/publisher key.json".into()),
+            host_binary: "bin/mycelium-desktop-host".into(),
+            pin,
+            state,
+            os_trust_store,
+            release_state: None,
+        }
+    }
+
+    fn local_command(args: &RunArgs) -> Command {
+        build_host_command(
+            args,
+            args.release.as_deref().unwrap(),
+            args.key.as_deref().unwrap(),
+        )
+    }
+
+    #[test]
+    fn run_requires_exactly_one_trust_source() {
+        assert!(validate_run_trust_source(&run_args(None, None, false)).is_err());
+        assert!(validate_run_trust_source(&run_args(
+            Some("pin.json".into()),
+            Some("state.json".into()),
+            false
+        ))
+        .is_err());
+        assert!(validate_run_trust_source(&run_args(Some("pin.json".into()), None, true)).is_err());
+        assert!(
+            validate_run_trust_source(&run_args(None, Some("state.json".into()), true)).is_err()
+        );
+    }
+
+    #[test]
+    fn run_forwards_paths_without_shell_interpolation() {
+        let args = run_args(Some("pins/trusted app.json".into()), None, false);
+        let command = local_command(&args);
+        assert_eq!(command.get_program(), args.host_binary.as_os_str());
+        let forwarded: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            forwarded,
+            vec![
+                "--release",
+                "release dir/release.json",
+                "--key",
+                "keys/publisher key.json",
+                "--pin",
+                "pins/trusted app.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn run_forwards_os_trust_store_selection() {
+        let args = run_args(None, None, true);
+        let command = local_command(&args);
+        let forwarded: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            forwarded.last().map(String::as_str),
+            Some("--os-trust-store")
+        );
+    }
+
+    #[test]
+    fn run_forwards_optional_release_rollback_state() {
+        let mut args = run_args(Some("pins/trusted.json".into()), None, false);
+        args.release_state = Some("state/release-floor.json".into());
+        let forwarded: Vec<String> = local_command(&args)
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            forwarded.ends_with(&["--release-state".into(), "state/release-floor.json".into(),])
+        );
+    }
+
+    #[test]
+    fn signed_release_origins_allow_only_listed_remote_directories() {
+        let mut payload = test_payload();
+        payload.origins = Some(vec!["https://publisher.example/apps/demo/".into()]);
+        let (release, _) = sign_release(payload, &SigningKey::from_bytes(&[8u8; 32])).unwrap();
+        let selected = parse_https_origin("https://publisher.example/apps/demo").unwrap();
+        assert!(ensure_release_origin_allowed(&release, &selected).is_ok());
+        let mirror = parse_https_origin("https://mirror.example/apps/demo/").unwrap();
+        assert!(ensure_release_origin_allowed(&release, &mirror).is_err());
+
+        let (legacy, _) =
+            sign_release(test_payload(), &SigningKey::from_bytes(&[8u8; 32])).unwrap();
+        assert!(ensure_release_origin_allowed(&legacy, &mirror).is_ok());
+    }
+
+    #[test]
+    fn remote_origin_requires_https_and_rejects_ambiguous_urls() {
+        assert_eq!(
+            parse_https_origin("https://publisher.example/apps/demo")
+                .unwrap()
+                .as_str(),
+            "https://publisher.example/apps/demo/"
+        );
+        for origin in [
+            "http://publisher.example/apps/demo/",
+            "https://user:pass@publisher.example/apps/demo/",
+            "https://publisher.example/apps/demo/?token=secret",
+            "https://publisher.example/apps/demo/#fragment",
+        ] {
+            assert!(parse_https_origin(origin).is_err(), "must reject {origin}");
+        }
+    }
+
+    #[test]
+    fn remote_resource_paths_cannot_escape_the_publisher_origin() {
+        let base = parse_https_origin("https://publisher.example/apps/demo/").unwrap();
+        let artifact = origin_resource_url(&base, "assets/app.wasm").unwrap();
+        assert_eq!(
+            artifact.as_str(),
+            "https://publisher.example/apps/demo/assets/app.wasm"
+        );
+        for path in [
+            "../other.wasm",
+            "/other.wasm",
+            "nested//app.wasm",
+            "C:/app.wasm",
+            "%2e%2e/other.wasm",
+        ] {
+            assert!(
+                origin_resource_url(&base, path).is_err(),
+                "must reject {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_parser_accepts_release_version_state_option() {
+        assert!(Cli::try_parse_from([
+            "mycelium",
+            "verify",
+            "--release",
+            "release.json",
+            "--key",
+            "publisher.json",
+            "--pin",
+            "pin.json",
+            "--release-state",
+            "version-state.json",
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn run_parser_requires_core_paths_and_rejects_conflicting_trust_sources() {
+        assert!(Cli::try_parse_from(["mycelium", "run"]).is_err());
+        assert!(Cli::try_parse_from([
+            "mycelium",
+            "run",
+            "--release",
+            "r",
+            "--key",
+            "k",
+            "--host-binary",
+            "h",
+            "--pin",
+            "p",
+            "--state",
+            "s",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "mycelium",
+            "run",
+            "--release",
+            "r",
+            "--publisher-key",
+            "k",
+            "--host-binary",
+            "h",
+            "--pin",
+            "p",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "mycelium",
+            "run",
+            "--origin",
+            "https://publisher.example/apps/demo/",
+            "--host-binary",
+            "h",
+            "--pin",
+            "p",
+            "--release-state",
+            "versions.json",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "mycelium",
+            "run",
+            "--release",
+            "r",
+            "--origin",
+            "https://publisher.example/apps/demo/",
+            "--host-binary",
+            "h",
+            "--pin",
+            "p",
+        ])
+        .is_err());
+    }
+
     fn test_temp_dir(label: &str) -> PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -985,6 +1762,7 @@ mod tests {
             artifact: "build/app.wasm".into(),
             publisher_key: ".mycelium/publisher.key".into(),
             capabilities: vec![],
+            release_origins: vec![],
         }
     }
 
@@ -1110,6 +1888,7 @@ mod tests {
                 sha256: artifact_sha256(wasm),
             },
             capabilities: vec![],
+            origins: None,
         };
         let (release, public_key) = sign_release(payload, &key).unwrap();
         let output = dir.join("release");
@@ -1125,6 +1904,151 @@ mod tests {
         assert_eq!(fs::read(output.join("release.json")).unwrap(), original);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn publish_command_verifies_release_and_atomically_copies_nested_artifact() {
+        let dir = test_temp_dir("publish-command");
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source");
+        let destination = dir.join("webroot/apps/test/v0.1.0");
+        let wasm = b"publish artifact bytes";
+        let signing_key = SigningKey::from_bytes(&[39u8; 32]);
+        let payload = ReleasePayload {
+            format: RELEASE_FORMAT.into(),
+            app: AppIdentity {
+                id: "publisher.test".into(),
+                name: "Test App".into(),
+                version: "0.1.0".into(),
+            },
+            abi: HOST_ABI.into(),
+            target: "wasm32-unknown-unknown".into(),
+            artifact: ArtifactDescriptor {
+                path: "modules/app.wasm".into(),
+                media_type: "application/wasm".into(),
+                size: wasm.len() as u64,
+                sha256: artifact_sha256(wasm),
+            },
+            capabilities: vec![],
+            origins: Some(vec!["https://publisher.example/apps/test/v0.1.0/".into()]),
+        };
+        let (release, public_key) = sign_release(payload, &signing_key).unwrap();
+        publish_release_directory(&source, wasm, &release, &public_key).unwrap();
+
+        publish(PublishArgs {
+            release_dir: source.clone(),
+            destination: destination.clone(),
+            origin: Some("https://publisher.example/apps/test/v0.1.0".into()),
+        })
+        .unwrap();
+        assert!(publish(PublishArgs {
+            release_dir: source.clone(),
+            destination: dir.join("wrong-origin"),
+            origin: Some("https://mirror.example/apps/test/v0.1.0/".into()),
+        })
+        .is_err());
+        assert_eq!(
+            fs::read(destination.join("modules/app.wasm")).unwrap(),
+            wasm
+        );
+        assert!(destination.join("release.json").is_file());
+        assert!(destination.join("publisher.public.json").is_file());
+
+        let tampered_source = dir.join("tampered");
+        publish_release_directory(&tampered_source, wasm, &release, &public_key).unwrap();
+        fs::write(tampered_source.join("modules/app.wasm"), b"tampered").unwrap();
+        let rejected_destination = dir.join("rejected");
+        assert!(publish(PublishArgs {
+            release_dir: tampered_source,
+            destination: rejected_destination.clone(),
+            origin: None,
+        })
+        .is_err());
+        assert!(!path_entry_exists(&rejected_destination));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verify_can_initialize_release_floor_and_reject_a_downgrade() {
+        let dir = test_temp_dir("verify-release-floor");
+        fs::create_dir_all(&dir).unwrap();
+        let signing_key = SigningKey::from_bytes(&[77u8; 32]);
+        let wasm = b"release artifact bytes";
+        let make_release = |version: &str| {
+            sign_release(
+                ReleasePayload {
+                    format: RELEASE_FORMAT.into(),
+                    app: AppIdentity {
+                        id: "publisher.test".into(),
+                        name: "Test App".into(),
+                        version: version.into(),
+                    },
+                    abi: HOST_ABI.into(),
+                    target: "wasm32-unknown-unknown".into(),
+                    artifact: ArtifactDescriptor {
+                        path: "app.wasm".into(),
+                        media_type: "application/wasm".into(),
+                        size: wasm.len() as u64,
+                        sha256: artifact_sha256(wasm),
+                    },
+                    capabilities: vec![],
+                    origins: None,
+                },
+                &signing_key,
+            )
+            .unwrap()
+        };
+        let (current_release, public_key) = make_release("2.0.0");
+        let pin = PublisherTrustPin {
+            format: TRUST_PIN_FORMAT.into(),
+            app_id: "publisher.test".into(),
+            key_id: public_key.key_id.clone(),
+        };
+        let pin_path = dir.join("pin.json");
+        fs::write(&pin_path, serde_json::to_vec(&pin).unwrap()).unwrap();
+        let state_path = dir.join("release-version-state.json");
+        let current_dir = dir.join("current");
+        publish_release_directory(&current_dir, wasm, &current_release, &public_key).unwrap();
+        let args_for = |release_dir: &Path| VerifyArgs {
+            release: release_dir.join("release.json"),
+            key: release_dir.join("publisher.public.json"),
+            pin: Some(pin_path.clone()),
+            state: None,
+            release_state: Some(state_path.clone()),
+        };
+        verify(args_for(&current_dir)).unwrap();
+        let saved: ReleaseVersionState =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(saved.version, "2.0.0");
+
+        let (older_release, _) = make_release("1.9.9");
+        let older_dir = dir.join("older");
+        publish_release_directory(&older_dir, wasm, &older_release, &public_key).unwrap();
+        assert!(verify(args_for(&older_dir)).is_err());
+        let after_rejected_downgrade: ReleaseVersionState =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(after_rejected_downgrade, saved);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bounded_stream_hashes_incrementally_and_rejects_oversize() {
+        let input = b"streamed artifact";
+        let mut output = Vec::new();
+        let (size, digest) =
+            copy_bounded_and_hash(std::io::Cursor::new(input), &mut output, input.len()).unwrap();
+        assert_eq!(size, input.len() as u64);
+        assert_eq!(digest, artifact_sha256(input));
+        assert_eq!(output, input);
+
+        let mut rejected_output = Vec::new();
+        assert!(copy_bounded_and_hash(
+            std::io::Cursor::new(input),
+            &mut rejected_output,
+            input.len() - 1,
+        )
+        .is_err());
+        assert!(rejected_output.is_empty());
     }
 
     #[test]
@@ -1288,6 +2212,20 @@ mod tests {
         config.publisher_key = "../../outside.key".into();
         assert!(validate_project_config(&config).is_err());
         config.publisher_key = "/absolute/private.key".into();
+        assert!(validate_project_config(&config).is_err());
+    }
+
+    #[test]
+    fn project_release_origins_are_validated_before_building() {
+        let mut config = valid_project_config();
+        config.release_origins = vec!["https://publisher.example/apps/demo/".into()];
+        assert!(validate_project_config(&config).is_ok());
+        config.release_origins = vec!["http://publisher.example/apps/demo/".into()];
+        assert!(validate_project_config(&config).is_err());
+        config.release_origins = vec![
+            "https://publisher.example/apps/demo/".into(),
+            "https://publisher.example/apps/demo/".into(),
+        ];
         assert!(validate_project_config(&config).is_err());
     }
 
