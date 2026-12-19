@@ -189,12 +189,9 @@ impl<B: NativeCatalogBackend> NativeCatalog<B> {
                     "index contains an invalid or duplicate app key".into(),
                 ));
             }
-            let serialized_entry = self
-                .backend
-                .read_entry(&id_hash)?
-                .ok_or_else(|| {
-                    CatalogError::InvalidCatalog("index references a missing entry".into())
-                })?;
+            let serialized_entry = self.backend.read_entry(&id_hash)?.ok_or_else(|| {
+                CatalogError::InvalidCatalog("index references a missing entry".into())
+            })?;
             if serialized_entry.len() > MAX_ENTRY_BYTES {
                 return Err(CatalogError::TooLarge);
             }
@@ -211,10 +208,7 @@ impl<B: NativeCatalogBackend> NativeCatalog<B> {
         Ok(map)
     }
 
-    fn write_index(
-        &self,
-        map: &BTreeMap<String, NativeCatalogEntry>,
-    ) -> Result<(), CatalogError> {
+    fn write_index(&self, map: &BTreeMap<String, NativeCatalogEntry>) -> Result<(), CatalogError> {
         if map.is_empty() {
             return self.backend.clear_index();
         }
@@ -395,8 +389,12 @@ mod tests {
 
         let wrong_entry = entry("demo.launcher", "Demo", "https://apps.example/");
         let wrong_hash = catalog_id_hash("other.app");
-        backend.write_entry(&wrong_hash, &serde_json::to_string(&wrong_entry).unwrap()).unwrap();
-        backend.write_index(&serde_json::to_string(&vec![wrong_hash]).unwrap()).unwrap();
+        backend
+            .write_entry(&wrong_hash, &serde_json::to_string(&wrong_entry).unwrap())
+            .unwrap();
+        backend
+            .write_index(&serde_json::to_string(&vec![wrong_hash]).unwrap())
+            .unwrap();
         assert!(matches!(
             catalog.list(),
             Err(CatalogError::InvalidCatalog(_))

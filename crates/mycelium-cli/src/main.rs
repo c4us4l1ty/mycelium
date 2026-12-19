@@ -1277,7 +1277,8 @@ fn validate_discovery_index(index: &PublicDiscoveryIndex) -> Result<()> {
             app_id: entry.app_id.clone(),
             key_id: "0".repeat(64),
         };
-        pin.validate().context("discovery index contains an invalid app ID")?;
+        pin.validate()
+            .context("discovery index contains an invalid app ID")?;
         let origin = parse_https_origin(&entry.origin)?;
         validate_public_discovery_origin(&origin)?;
         if origin.as_str() != entry.origin {
@@ -1335,9 +1336,7 @@ fn catalog_add(args: CatalogAddArgs) -> Result<()> {
     OsNativeCatalog::default().add(entry.clone())?;
     println!(
         "Added {} ({}) at {} to the OS-protected native catalog",
-        entry.name,
-        entry.app_id,
-        entry.origin
+        entry.name, entry.app_id, entry.origin
     );
     println!(
         "The catalog stores a launch location only; each launch still verifies against publisher key {} in the OS trust store.",
@@ -1365,7 +1364,10 @@ fn catalog_list() -> Result<()> {
                 "{}\t{}\t{}\tkey {}",
                 entry.app_id, entry.name, entry.origin, state.key_id
             ),
-            None => println!("{}\t{}\t{}\tTRUST MISSING", entry.app_id, entry.name, entry.origin),
+            None => println!(
+                "{}\t{}\t{}\tTRUST MISSING",
+                entry.app_id, entry.name, entry.origin
+            ),
         }
     }
     Ok(())
@@ -1427,7 +1429,9 @@ fn native_catalog_lock() -> Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let lock = options.open(&lock_path).context("opening native catalog lock")?;
+    let lock = options
+        .open(&lock_path)
+        .context("opening native catalog lock")?;
     lock.lock_exclusive().context("locking native catalog")?;
     Ok(lock)
 }
@@ -1907,10 +1911,17 @@ mod tests {
         assert!(validate_discovery_index(&invalid).is_err());
         invalid.entries[1] = invalid.entries[0].clone();
         assert!(validate_discovery_index(&invalid).is_err());
-        for origin in ["https://127.0.0.1/", "https://service.local/", "https://router.home.arpa/"] {
+        for origin in [
+            "https://127.0.0.1/",
+            "https://service.local/",
+            "https://router.home.arpa/",
+        ] {
             assert!(validate_public_discovery_origin(&Url::parse(origin).unwrap()).is_err());
         }
-        assert!(validate_public_discovery_origin(&Url::parse("https://publisher.example/").unwrap()).is_ok());
+        assert!(validate_public_discovery_origin(
+            &Url::parse("https://publisher.example/").unwrap()
+        )
+        .is_ok());
     }
 
     fn run_args(pin: Option<PathBuf>, state: Option<PathBuf>, os_trust_store: bool) -> RunArgs {
