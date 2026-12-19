@@ -339,7 +339,6 @@ function renderUi(ui, sendEvent) {
   const app = document.querySelector("#app");
   const root = document.querySelector("#app-ui");
   const title = document.querySelector("#app-title");
-  const canvas = document.querySelector("#app-frame");
   title.textContent = ui.title;
   root.replaceChildren();
   const active = new Map();

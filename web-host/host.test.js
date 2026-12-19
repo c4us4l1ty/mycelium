@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
 import {
   canonicalJson,
   rejectDuplicateJsonKeys,
@@ -8,7 +10,6 @@ import {
   validateUi,
   verifySignedRelease,
 } from "./host.js";
-
 
 const pin = { appId: "studio.demo", keyId: "a".repeat(64) };
 const publisher = {
@@ -36,6 +37,58 @@ const release = {
 };
 
 const hex = (bytes) => [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+const u32 = (number) => {
+  const bytes = [];
+  let value = number >>> 0;
+  do { let byte = value & 0x7f; value >>>= 7; if (value) byte |= 0x80; bytes.push(byte); } while (value);
+  return bytes;
+};
+const s32 = (number) => {
+  const bytes = [];
+  let value = number | 0;
+  for (;;) {
+    let byte = value & 0x7f;
+    value >>= 7;
+    const done = (value === 0 && (byte & 0x40) === 0) || (value === -1 && (byte & 0x40) !== 0);
+    if (!done) byte |= 0x80;
+    bytes.push(byte);
+    if (done) return bytes;
+  }
+};
+const wasmSection = (id, payload) => [id, ...u32(payload.length), ...payload];
+const wasmName = (name) => { const bytes = [...new TextEncoder().encode(name)]; return [...u32(bytes.length), ...bytes]; };
+
+function guestWithHostOutputs() {
+  const ui = '{"abi":"mycelium.ui.v0","title":"Worker","elements":[]}';
+  const log = "hello";
+  const uiBytes = [...new TextEncoder().encode(ui)];
+  const data = [...new TextEncoder().encode(log + ui), 24, 128, 220, 255];
+  const logPointer = 64;
+  const uiPointer = logPointer + log.length;
+  const framePointer = uiPointer + uiBytes.length;
+  const types = [3, 0x60, 2, 0x7f, 0x7f, 0, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0, 0x60, 0, 1, 0x7f];
+  const imports = [3,
+    ...wasmName("mycelium_host_v0"), ...wasmName("log"), 0, 0,
+    ...wasmName("mycelium_host_v0"), ...wasmName("ui_submit"), 0, 0,
+    ...wasmName("mycelium_host_v0"), ...wasmName("frame_submit"), 0, 1,
+  ];
+  const exports = [2, ...wasmName("memory"), 2, 0, ...wasmName("mycelium_start"), 0, 3];
+  const body = [
+    0,
+    0x41, ...s32(logPointer), 0x41, ...s32(log.length), 0x10, 0,
+    0x41, ...s32(uiPointer), 0x41, ...s32(uiBytes.length), 0x10, 1,
+    0x41, ...s32(framePointer), 0x41, 1, 0x41, 1, 0x41, 4, 0x10, 2,
+    0x41, 0, 0x0b,
+  ];
+  const code = [1, ...u32(body.length), ...body];
+  const dataSection = [1, 0, 0x41, ...s32(64), 0x0b, ...u32(data.length), ...data];
+  return new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...wasmSection(1, types), ...wasmSection(2, imports), ...wasmSection(3, [1, 2]),
+    ...wasmSection(5, [1, 1, 1, 0x80, 2]), ...wasmSection(7, exports),
+    ...wasmSection(10, code), ...wasmSection(11, dataSection),
+  ]);
+}
 
 test("canonical JSON sorts object keys and preserves array order", () => {
   assert.equal(canonicalJson({ z: 1, a: { y: true, b: "x" }, list: [2, 1] }),
@@ -104,6 +157,156 @@ test("Wasm section scan detects implicit start sections", () => {
   assert.equal(sectionHasStartSection(new Uint8Array(header)), false);
   assert.equal(sectionHasStartSection(new Uint8Array([...header, 8, 1, 0])), true);
   assert.throws(() => sectionHasStartSection(new Uint8Array([...header, 8, 4, 0])), /extends beyond/);
+});
+
+test("browser worker starts a basic Wasm guest and refuses unsupported events", async () => {
+  const workerSource = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
+  const messages = [];
+  const self = {};
+  const context = vm.createContext({
+    self,
+    postMessage: (message) => messages.push(message),
+    WebAssembly,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Number,
+    Error,
+  });
+  vm.runInContext(workerSource, context);
+  const minimalGuest = new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 5, 1, 0x60, 0, 1, 0x7f,
+    3, 2, 1, 0,
+    5, 5, 1, 1, 1, 0x80, 2,
+    7, 27, 2, 6, 109, 101, 109, 111, 114, 121, 2, 0,
+    14, 109, 121, 99, 101, 108, 105, 117, 109, 95, 115, 116, 97, 114, 116, 0, 0,
+    10, 6, 1, 4, 0, 0x41, 0, 0x0b,
+  ]);
+  assert.equal(WebAssembly.validate(minimalGuest), true);
+  await self.onmessage({ data: { type: "init", bytes: minimalGuest.buffer } });
+  assert.equal(messages[0].type, "started");
+  assert.equal(messages[0].status, 0);
+  assert.equal(messages[0].events, false);
+  await self.onmessage({ data: { type: "event", event: { abi: "mycelium.event.v0", type: "button_activate", target_id: "go" } } });
+  assert.equal(messages[1].type, "error");
+  assert.match(messages[1].message, /does not support event delivery/);
+});
+
+test("compiled Rust SDK fixture runs within the browser-host module profile when CI supplies it", async (t) => {
+  const fixturePath = process.env.MYCELIUM_RUST_FIXTURE_WASM;
+  if (!fixturePath) {
+    t.skip("CI did not supply the compiled Rust guest fixture");
+    return;
+  }
+  const workerSource = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
+  const messages = [];
+  const self = {};
+  const context = vm.createContext({
+    self,
+    postMessage: (message) => messages.push(message),
+    WebAssembly,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Number,
+    Error,
+  });
+  vm.runInContext(workerSource, context);
+  const wasm = new Uint8Array(readFileSync(fixturePath));
+  assert.equal(WebAssembly.validate(wasm), true);
+  await self.onmessage({ data: { type: "init", bytes: wasm.buffer } });
+  const started = messages.find((message) => message.type === "started");
+  assert.ok(started, JSON.stringify(messages));
+  assert.equal(started.status, 0);
+  assert.equal(started.events, true);
+  assert.ok(messages.some((message) => message.type === "log" && message.text === "Rust guest fixture started"));
+  assert.ok(messages.some((message) => message.type === "ui" && JSON.parse(message.json).title === "Rust SDK fixture"));
+});
+
+test("browser worker rejects wrong ABI signatures, unbounded-size memory, and unknown imports", async () => {
+  const workerSource = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
+  const run = async (bytes) => {
+    const messages = [];
+    const self = {};
+    const context = vm.createContext({
+      self,
+      postMessage: (message) => messages.push(message),
+      WebAssembly,
+      TextDecoder,
+      TextEncoder,
+      Uint8Array,
+      Number,
+      Error,
+    });
+    vm.runInContext(workerSource, context);
+    await self.onmessage({ data: { type: "init", bytes: bytes.buffer } });
+    return messages;
+  };
+
+  const wrongSignature = new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 5, 1, 0x60, 0, 1, 0x7e,
+    3, 2, 1, 0,
+    5, 5, 1, 1, 1, 0x80, 2,
+    7, 27, 2, 6, 109, 101, 109, 111, 114, 121, 2, 0,
+    14, 109, 121, 99, 101, 108, 105, 117, 109, 95, 115, 116, 97, 114, 116, 0, 0,
+    10, 6, 1, 4, 0, 0x42, 0, 0x0b,
+  ]);
+  assert.equal(WebAssembly.validate(wrongSignature), true);
+  const signatureResult = await run(wrongSignature);
+  assert.equal(signatureResult[0].type, "error");
+  assert.match(signatureResult[0].message, /wrong ABI v0 function signature/);
+
+  const tooLargeMemory = new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 5, 1, 0x60, 0, 1, 0x7f,
+    3, 2, 1, 0,
+    5, 5, 1, 1, 1, 0x81, 0x08,
+    7, 27, 2, 6, 109, 101, 109, 111, 114, 121, 2, 0,
+    14, 109, 121, 99, 101, 108, 105, 117, 109, 95, 115, 116, 97, 114, 116, 0, 0,
+    10, 6, 1, 4, 0, 0x41, 0, 0x0b,
+  ]);
+  assert.equal(WebAssembly.validate(tooLargeMemory), true);
+  const memoryResult = await run(tooLargeMemory);
+  assert.equal(memoryResult[0].type, "error");
+  assert.match(memoryResult[0].message, /64 MiB/);
+
+  const unknownImport = guestWithHostOutputs();
+  const importName = [...new TextEncoder().encode("frame_submit")];
+  const importOffset = unknownImport.findIndex((byte, index) => importName.every((value, i) => unknownImport[index + i] === value));
+  assert.notEqual(importOffset, -1);
+  unknownImport[importOffset + importName.length - 1] = "x".charCodeAt(0);
+  assert.equal(WebAssembly.validate(unknownImport), true);
+  const importResult = await run(unknownImport);
+  assert.equal(importResult[0].type, "error");
+  assert.match(importResult[0].message, /unsupported Wasm import/);
+});
+
+test("browser worker bounds and forwards guest logs, UI, and RGBA frames", async () => {
+  const workerSource = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
+  const messages = [];
+  const self = {};
+  const context = vm.createContext({
+    self,
+    postMessage: (message) => messages.push(message),
+    WebAssembly,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Number,
+    Error,
+  });
+  vm.runInContext(workerSource, context);
+  const guest = guestWithHostOutputs();
+  assert.equal(WebAssembly.validate(guest), true);
+  await self.onmessage({ data: { type: "init", bytes: guest.buffer } });
+  assert.deepEqual(messages.map((message) => message.type), ["log", "ui", "frame", "started"]);
+  assert.equal(messages[0].text, "hello");
+  assert.equal(JSON.parse(messages[1].json).title, "Worker");
+  assert.equal(messages[2].width, 1);
+  assert.deepEqual([...new Uint8Array(messages[2].rgba)], [24, 128, 220, 255]);
+  assert.equal(messages[3].status, 0);
 });
 
 test("UI validation bounds safe structured controls and rejects duplicate IDs", () => {

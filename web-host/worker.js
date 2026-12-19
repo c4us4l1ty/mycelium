@@ -29,28 +29,163 @@ function guestRange(pointer, length, maximum) {
   return new Uint8Array(memory.buffer, start, size);
 }
 
-function checkModuleShape(module) {
-  for (const item of WebAssembly.Module.imports(module)) {
-    if (item.module !== "mycelium_host_v0" || item.kind !== "function" ||
-        !["log", "ui_submit", "frame_submit"].includes(item.name)) {
-      throw new Error(`unsupported Wasm import: ${item.module}.${item.name}`);
-    }
+class WasmReader {
+  constructor(bytes) { this.bytes = bytes; this.offset = 0; }
+  get remaining() { return this.bytes.length - this.offset; }
+  readByte() {
+    if (this.offset >= this.bytes.length) throw new Error("truncated Wasm section");
+    return this.bytes[this.offset++];
   }
-  const exports = new Map(WebAssembly.Module.exports(module).map((item) => [item.name, item.kind]));
-  if (exports.get("memory") !== "memory") throw new Error("guest must export its linear memory");
-  if (exports.get("mycelium_start") !== "function") throw new Error("guest must export mycelium_start");
+  readU32() {
+    let result = 0;
+    let shift = 0;
+    for (let index = 0; index < 5; index += 1) {
+      const byte = this.readByte();
+      if (index === 4 && (byte & 0xf0) !== 0) throw new Error("invalid Wasm unsigned integer");
+      result += (byte & 0x7f) * (2 ** shift);
+      if ((byte & 0x80) === 0) return result;
+      shift += 7;
+    }
+    throw new Error("invalid Wasm unsigned integer");
+  }
+  readBytes(length) {
+    if (!Number.isSafeInteger(length) || length < 0 || length > this.remaining) throw new Error("Wasm section is truncated");
+    const bytes = this.bytes.subarray(this.offset, this.offset + length);
+    this.offset += length;
+    return bytes;
+  }
+  readName() {
+    const length = this.readU32();
+    if (length > 1024) throw new Error("Wasm import/export name exceeds the parser limit");
+    return decoder.decode(this.readBytes(length));
+  }
+  readCount(maximum, label) {
+    const count = this.readU32();
+    if (count > maximum) throw new Error(`${label} exceeds the browser-host parser limit`);
+    return count;
+  }
+}
+
+function readValueType(reader) {
+  const code = reader.readByte();
+  const names = new Map([[0x7f, "i32"], [0x7e, "i64"], [0x7d, "f32"], [0x7c, "f64"], [0x7b, "v128"], [0x70, "funcref"], [0x6f, "externref"]]);
+  const name = names.get(code);
+  if (!name) throw new Error("unsupported Wasm value type in the browser host");
+  return name;
+}
+
+function readFunctionType(reader) {
+  if (reader.readByte() !== 0x60) throw new Error("unsupported Wasm type declaration in the browser host");
+  const parameterCount = reader.readCount(64, "Wasm function parameters");
+  const parameters = [];
+  for (let i = 0; i < parameterCount; i += 1) parameters.push(readValueType(reader));
+  const resultCount = reader.readCount(4, "Wasm function results");
+  const results = [];
+  for (let i = 0; i < resultCount; i += 1) results.push(readValueType(reader));
+  return { parameters, results };
+}
+
+function sameSignature(actual, parameters, results) {
+  return actual && actual.parameters.length === parameters.length && actual.results.length === results.length &&
+    actual.parameters.every((item, index) => item === parameters[index]) &&
+    actual.results.every((item, index) => item === results[index]);
+}
+
+function checkModuleShape(bytes) {
+  const wasm = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (wasm.length < 8 || wasm[0] !== 0 || wasm[1] !== 0x61 || wasm[2] !== 0x73 || wasm[3] !== 0x6d) {
+    throw new Error("artifact is not a Wasm module");
+  }
+  const types = [];
+  const importedFunctions = [];
+  const definedFunctions = [];
+  const exports = new Map();
+  let memoryLimits = null;
+  let offset = 8;
+  while (offset < wasm.length) {
+    const id = wasm[offset++];
+    const lengthReader = new WasmReader(wasm.subarray(offset));
+    const sectionLength = lengthReader.readU32();
+    offset += lengthReader.offset;
+    if (sectionLength > wasm.length - offset) throw new Error("Wasm section extends beyond the module");
+    const section = new WasmReader(wasm.subarray(offset, offset + sectionLength));
+    offset += sectionLength;
+    if (id === 8) throw new Error("ABI v0 modules must not contain an implicit Wasm start section");
+    if (id === 1) {
+      const count = section.readCount(10000, "Wasm type section");
+      for (let i = 0; i < count; i += 1) types.push(readFunctionType(section));
+    } else if (id === 2) {
+      const count = section.readCount(10000, "Wasm imports");
+      for (let i = 0; i < count; i += 1) {
+        const moduleName = section.readName();
+        const name = section.readName();
+        const kind = section.readByte();
+        if (kind !== 0 || moduleName !== "mycelium_host_v0" || !["log", "ui_submit", "frame_submit"].includes(name)) {
+          throw new Error(`unsupported Wasm import: ${moduleName}.${name}`);
+        }
+        const typeIndex = section.readU32();
+        if (typeIndex >= types.length) throw new Error("Wasm import references an unknown function type");
+        if (importedFunctions.some((item) => item.name === name)) throw new Error(`duplicate Wasm import: ${name}`);
+        const type = types[typeIndex];
+        const expected = name === "frame_submit" ? [["i32", "i32", "i32", "i32"], []] : [["i32", "i32"], []];
+        if (!sameSignature(type, expected[0], expected[1])) throw new Error(`Wasm import ${name} has the wrong ABI v0 function signature`);
+        importedFunctions.push({ name, type });
+      }
+    } else if (id === 3) {
+      const count = section.readCount(100000, "Wasm functions");
+      for (let i = 0; i < count; i += 1) {
+        const typeIndex = section.readU32();
+        if (typeIndex >= types.length) throw new Error("Wasm function references an unknown type");
+        definedFunctions.push(types[typeIndex]);
+      }
+    } else if (id === 5) {
+      const count = section.readCount(1, "Wasm memories");
+      if (count !== 1) throw new Error("browser host requires exactly one defined Wasm memory");
+      const flags = section.readU32();
+      if (flags !== 1) throw new Error("browser host requires a non-shared 32-bit Wasm memory with a declared maximum");
+      const minimum = section.readU32();
+      const maximum = section.readU32();
+      if (minimum > maximum || maximum > 1024) throw new Error("Wasm memory must be limited to at most 64 MiB");
+      memoryLimits = { minimum, maximum };
+    } else if (id === 7) {
+      const count = section.readCount(10000, "Wasm exports");
+      for (let i = 0; i < count; i += 1) {
+        const name = section.readName();
+        const kind = section.readByte();
+        const index = section.readU32();
+        if (exports.has(name)) throw new Error(`duplicate Wasm export: ${name}`);
+        exports.set(name, { kind, index });
+      }
+    }
+    if (section.remaining !== 0 && [1, 2, 3, 5, 7].includes(id)) throw new Error("Wasm section contains unparsed data");
+  }
+
+  if (!memoryLimits) throw new Error("browser host requires a defined, bounded Wasm memory");
+  const functions = [...importedFunctions.map((item) => item.type), ...definedFunctions];
+  const memory = exports.get("memory");
+  if (!memory || memory.kind !== 2 || memory.index !== 0) throw new Error("guest must export its single linear memory");
+  const expectedFunctions = new Map([
+    ["mycelium_start", [[], ["i32"]]],
+    ["mycelium_event", [["i32", "i32"], []]],
+    ["mycelium_alloc", [["i32"], ["i32"]]],
+    ["mycelium_dealloc", [["i32", "i32"], []]],
+    ["mycelium_stop", [[], []]],
+  ]);
+  for (const [name, descriptor] of exports) {
+    if (name === "memory") continue;
+    if (name === "__data_end" || name === "__heap_base") {
+      if (descriptor.kind !== 3) throw new Error(`Rust metadata export ${name} must be a global`);
+      continue;
+    }
+    const expected = expectedFunctions.get(name);
+    if (!expected || descriptor.kind !== 0) throw new Error(`unsupported Wasm export: ${name}`);
+    const signature = functions[descriptor.index];
+    if (!sameSignature(signature, expected[0], expected[1])) throw new Error(`Wasm export ${name} has the wrong ABI v0 function signature`);
+  }
+  if (!exports.has("mycelium_start")) throw new Error("guest must export mycelium_start");
   const eventNames = ["mycelium_event", "mycelium_alloc", "mycelium_dealloc"];
   const eventCount = eventNames.filter((name) => exports.has(name)).length;
   if (eventCount !== 0 && eventCount !== eventNames.length) throw new Error("guest has an incomplete event export group");
-  for (const [name, kind] of exports) {
-    if (["memory", "mycelium_start", "mycelium_event", "mycelium_alloc", "mycelium_dealloc"].includes(name)) {
-      if ((name === "memory" && kind !== "memory") || (name !== "memory" && kind !== "function")) throw new Error(`invalid export kind for ${name}`);
-    } else if (name === "mycelium_stop") {
-      if (kind !== "function") throw new Error("mycelium_stop must be a function");
-    } else if ((name === "__data_end" || name === "__heap_base") && kind === "global") {
-      // Narrow Rust toolchain metadata exception also accepted by the native reference host.
-    } else throw new Error(`unsupported Wasm export: ${name}`);
-  }
   return eventCount === eventNames.length;
 }
 
@@ -89,7 +224,7 @@ function importsForGuest() {
 async function initialize(bytes) {
   resetOutputBudget();
   const module = await WebAssembly.compile(bytes);
-  eventExports = checkModuleShape(module);
+  eventExports = checkModuleShape(new Uint8Array(bytes));
   instance = await WebAssembly.instantiate(module, importsForGuest());
   memory = instance.exports.memory;
   if (!(memory instanceof WebAssembly.Memory)) throw new Error("guest memory export is invalid");

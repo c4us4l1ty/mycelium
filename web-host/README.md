@@ -34,7 +34,7 @@ The iframe example assumes the host is served from an origin different from its 
 
 ## Explicit limitations
 
-The browser WebAssembly API does not expose function import/export signatures, and this prototype does not yet implement a full binary type-section validator. The Web Worker is a responsiveness boundary, not a substitute for browser/process isolation; this host does not enforce a hard Wasm memory maximum, fuel budget, event-rate policy, hardware rollback state, publisher key transitions, or revocation freshness. Calls that exceed its wall-time timer cause worker termination, but browser scheduling can affect the observed time. WebCrypto Ed25519 support is browser-dependent and unsupported browsers fail closed.
+The worker applies a constrained core-Wasm binary check for exact ABI v0 import/export signatures and requires one non-shared 32-bit memory with a declared maximum no greater than 64 MiB. Unsupported type declarations, memory64/shared memory, and unbounded memories are rejected. This parser is an initial implementation and still needs differential/fuzz testing against the native host and toolchain matrix. The Web Worker is a responsiveness boundary, not a substitute for browser/process isolation; table growth is not separately capped, and this host does not enforce a Wasm fuel budget, session-wide event-rate policy, hardware rollback state, publisher key transitions, or revocation freshness. Calls that exceed its wall-time timer cause worker termination, but browser scheduling can affect the observed time. WebCrypto Ed25519 support is browser-dependent and unsupported browsers fail closed.
 
 No guest network, local storage, discovery, peer transfer, relay, persistent pinning, native launcher integration, mobile support, or email-login/HTTPS-backend capability is implemented here. Releases requesting any capability are rejected. A valid publisher signature proves the signed bytes came from the corresponding key; it does not establish that the app is safe. Do not use this prototype to run untrusted production apps or enter credentials.
 
@@ -44,4 +44,4 @@ No guest network, local storage, discovery, peer transfer, relay, persistent pin
 npm test --prefix web-host
 ```
 
-The Node tests cover canonicalization/validation edge cases and the Wasm start-section scan; they are not browser integration, cross-origin, or security tests. A browser conformance suite remains required before this host can satisfy the roadmap's Phase 3 exit gate.
+The Node tests cover canonicalization, Ed25519 signatures, guest Worker execution, ABI imports/exports, memory limits, and UI validation. CI also feeds the compiled Rust SDK fixture through the browser Worker profile with a 64 MiB Wasm memory maximum. These are not real-browser integration, cross-origin, or security tests; those remain required before this host can satisfy the roadmap's Phase 3 exit gate.
