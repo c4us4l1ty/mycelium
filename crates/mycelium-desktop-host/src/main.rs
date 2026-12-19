@@ -11,8 +11,10 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use eframe::egui;
-use mycelium_core::{PublisherPublicKey, PublisherTrustPin, SignedRelease};
-use mycelium_host::{start_pinned_session, ExecutionOutput, GuestSession, SubmittedFrame};
+use mycelium_core::{PublisherPublicKey, PublisherTrustPin, PublisherTrustState, SignedRelease};
+use mycelium_host::{
+    start_pinned_session, start_trust_state_session, ExecutionOutput, GuestSession, SubmittedFrame,
+};
 use serde_json::{json, Value};
 
 const MAX_RELEASE_BYTES: u64 = 1024 * 1024;
@@ -28,10 +30,14 @@ struct Args {
     /// Signed release descriptor in a local release directory.
     #[arg(long)]
     release: PathBuf,
-    /// Independently trusted app/key pin record.
-    #[arg(long)]
-    pin: PathBuf,
-    /// Publisher public-key record matching the trusted pin.
+    /// Independently trusted app/key pin record (mutually exclusive with --state).
+    #[arg(long, conflicts_with = "state")]
+    pin: Option<PathBuf>,
+    /// Caller-maintained app trust state (mutually exclusive with --pin).
+    /// This file is not protected against local tampering or rollback.
+    #[arg(long, conflicts_with = "pin")]
+    state: Option<PathBuf>,
+    /// Publisher public-key record matching the pin or trust state.
     #[arg(long)]
     key: PathBuf,
 }
@@ -41,9 +47,25 @@ fn main() -> Result<()> {
     let release_bytes = read_bounded(&args.release, MAX_RELEASE_BYTES)?;
     let release: SignedRelease =
         serde_json::from_slice(&release_bytes).context("parsing signed release descriptor")?;
-    let pin: PublisherTrustPin =
-        serde_json::from_slice(&read_bounded(&args.pin, MAX_KEY_OR_PIN_BYTES)?)
-            .context("parsing trusted publisher pin")?;
+    let pin = args
+        .pin
+        .as_ref()
+        .map(|path| read_bounded(path, MAX_KEY_OR_PIN_BYTES))
+        .transpose()?
+        .map(|bytes| serde_json::from_slice::<PublisherTrustPin>(&bytes))
+        .transpose()
+        .context("parsing trusted publisher pin")?;
+    let trust_state = args
+        .state
+        .as_ref()
+        .map(|path| read_bounded(path, MAX_KEY_OR_PIN_BYTES))
+        .transpose()?
+        .map(|bytes| serde_json::from_slice::<PublisherTrustState>(&bytes))
+        .transpose()
+        .context("parsing publisher trust state")?;
+    if pin.is_none() && trust_state.is_none() {
+        bail!("provide either --pin or --state to establish app-specific trust");
+    }
     let key: PublisherPublicKey =
         serde_json::from_slice(&read_bounded(&args.key, MAX_KEY_OR_PIN_BYTES)?)
             .context("parsing publisher public-key record")?;
@@ -62,8 +84,15 @@ fn main() -> Result<()> {
         bail!("artifact size differs from the signed release descriptor");
     }
     let wasm = read_bounded(&wasm_path, MAX_WASM_BYTES)?;
-    let session = start_pinned_session(&release, &pin, &key, &wasm)
-        .context("verifying pinned release and starting guest")?;
+    let session = if let Some(pin) = &pin {
+        start_pinned_session(&release, pin, &key, &wasm)
+            .context("verifying pinned release and starting guest")?
+    } else if let Some(state) = &trust_state {
+        start_trust_state_session(&release, state, &key, &wasm)
+            .context("verifying trust-state release and starting guest")?
+    } else {
+        unreachable!("exactly one trust source was required above")
+    };
     let output = session.output();
     let app_name = release.payload.app.name.clone();
     let app_id = release.payload.app.id.clone();

@@ -57,7 +57,8 @@ pub use limits::ExecutionLimits;
 pub use output::{ExecutionOutput, SubmittedFrame};
 
 use mycelium_core::{
-    verify_pinned_release_artifact, PublisherPublicKey, PublisherTrustPin, SignedRelease,
+    verify_artifact, verify_pinned_release_artifact, verify_trust_state_release,
+    PublisherPublicKey, PublisherTrustPin, PublisherTrustState, SignedRelease,
 };
 
 /// Verify the app-specific publisher pin and artifact, then start one live
@@ -85,6 +86,23 @@ pub fn start_pinned_session_with_limits(
 ) -> Result<GuestSession, ExecutionError> {
     verify_pinned_release_artifact(release, pin, trusted_key, wasm)?;
     executor::start_verified_inner(wasm, limits, None)
+}
+
+/// Verify a release against caller-maintained app trust state and its active
+/// publisher key, verify the exact artifact bytes, then start one guest.
+///
+/// `state` is not self-authenticating. Callers must store and advance it
+/// atomically in a trusted location. This function does not provide
+/// rollback-resistant persistence or release-version rollback policy.
+pub fn start_trust_state_session(
+    release: &SignedRelease,
+    state: &PublisherTrustState,
+    trusted_key: &PublisherPublicKey,
+    wasm: &[u8],
+) -> Result<GuestSession, ExecutionError> {
+    verify_trust_state_release(release, state, trusted_key)?;
+    verify_artifact(release, wasm)?;
+    executor::start_verified_inner(wasm, ExecutionLimits::default(), None)
 }
 
 /// Verify `release` against `trusted_key` and its artifact bytes, then

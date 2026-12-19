@@ -13,11 +13,12 @@ use wasm_consts::*;
 use ed25519_dalek::SigningKey;
 use mycelium_core::{
     artifact_sha256, sign_release, AppIdentity, ArtifactDescriptor, PublisherPublicKey,
-    PublisherTrustPin, ReleasePayload, SignedRelease, HOST_ABI, RELEASE_FORMAT, TRUST_PIN_FORMAT,
+    PublisherTrustPin, PublisherTrustState, ReleasePayload, SignedRelease, HOST_ABI,
+    RELEASE_FORMAT, TRUST_PIN_FORMAT,
 };
 use mycelium_host::{
-    execute_release, execute_release_with_events, start_pinned_session, ExecutionError,
-    ExecutionLimits, ExecutionOutput,
+    execute_release, execute_release_with_events, start_pinned_session, start_trust_state_session,
+    ExecutionError, ExecutionLimits, ExecutionOutput,
 };
 
 const VALID_EVENT: &str =
@@ -401,6 +402,28 @@ fn pinned_session_rejects_signed_invalid_wasm_module() {
         .err()
         .expect("invalid module rejected");
     assert!(matches!(err, ExecutionError::InvalidModule(_)), "{err:?}");
+}
+
+#[test]
+fn trust_state_session_accepts_active_key_and_app() {
+    let (release, key) = signed(STATUS0);
+    let state = PublisherTrustState::from_pin(&pin_for(&release, &key)).unwrap();
+
+    let session = start_trust_state_session(&release, &state, &key, STATUS0)
+        .expect("active trust state permits launch");
+    assert!(session.is_running());
+}
+
+#[test]
+fn trust_state_session_rejects_wrong_app_before_execution() {
+    let (release, key) = signed(STATUS0);
+    let mut state = PublisherTrustState::from_pin(&pin_for(&release, &key)).unwrap();
+    state.app_id = "other.app".into();
+
+    let err = start_trust_state_session(&release, &state, &key, STATUS0)
+        .err()
+        .expect("wrong trust-state app rejected");
+    assert!(matches!(err, ExecutionError::Release(_)), "{err:?}");
 }
 
 // ---------------------------------------------------------------------------
