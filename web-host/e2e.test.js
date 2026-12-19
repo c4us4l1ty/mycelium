@@ -412,6 +412,8 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await failedStartPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
     await failedStartPage.locator("#key-id").fill(keyId);
     await failedStartPage.locator("#launch").click();
+    await failedStartPage.locator("#network-consent").waitFor({ state: "visible" });
+    await failedStartPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
     await failedStartPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Guest startup failed with status 1"));
     assert.equal(await failedStartPage.locator("#app").isVisible(), false,
       "guest UI from a failed startup must remain buffered and undisplayed");
