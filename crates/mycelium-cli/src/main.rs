@@ -1,17 +1,18 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
+use fs2::FileExt;
 use mycelium_core::{
-    advance_trust_state, artifact_sha256, sign_key_transition, sign_release, verify_artifact,
-    verify_key_transition, verify_pinned_release, verify_release, verify_trust_state_release,
-    AppIdentity, ArtifactDescriptor, CapabilityRequest, PublisherPublicKey, PublisherTrustPin,
-    PublisherTrustState, ReleasePayload, SignedKeyTransition, HOST_ABI, RELEASE_FORMAT,
-    TRUST_PIN_FORMAT,
+    advance_trust_state, artifact_sha256, next_release_version_state, sign_key_transition,
+    sign_release, verify_artifact, verify_key_transition, verify_pinned_release, verify_release,
+    verify_trust_state_release, AppIdentity, ArtifactDescriptor, CapabilityRequest,
+    PublisherPublicKey, PublisherTrustPin, PublisherTrustState, ReleasePayload,
+    ReleaseVersionState, SignedKeyTransition, HOST_ABI, RELEASE_FORMAT, TRUST_PIN_FORMAT,
 };
 use mycelium_trust_store::OsTrustStore;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -27,6 +28,7 @@ const MAX_RELEASE_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 const MAX_PUBLISHER_KEY_RECORD_BYTES: usize = 16 * 1024;
 const MAX_TRUST_PIN_BYTES: usize = 16 * 1024;
 const MAX_TRUST_STATE_BYTES: usize = 16 * 1024;
+const MAX_RELEASE_VERSION_STATE_BYTES: usize = 16 * 1024;
 const MAX_KEY_TRANSITION_BYTES: usize = 64 * 1024;
 const MAX_PRIVATE_KEY_BYTES: usize = 32;
 const MAX_WASM_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
@@ -53,7 +55,7 @@ enum Commands {
     /// Launch a local release or fetch a direct HTTPS origin through the experimental native host.
     Run(RunArgs),
     /// Verify a signature, supplied publisher key, optional pin, and artifact.
-    /// Trust in the key or pin source must be established separately.
+    /// Trust in the key or pin source must be established separately; optional release state checks SemVer rollback.
     Verify(VerifyArgs),
     /// Create a non-overwriting app/key pin after independent fingerprint confirmation.
     Pin(PinArgs),
@@ -141,6 +143,9 @@ struct VerifyArgs {
     /// Optional active app/key binding and transition state from a protected trust store.
     #[arg(long, conflicts_with = "pin")]
     state: Option<PathBuf>,
+    /// Optional caller-maintained SemVer release-version floor.
+    #[arg(long)]
+    release_state: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -626,6 +631,57 @@ fn fetch_bounded(agent: &ureq::Agent, url: &Url, limit: usize) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+fn update_release_version_state_file(
+    path: &Path,
+    release: &mycelium_core::SignedRelease,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).context("creating release-version-state directory")?;
+    let mut lock_name = path
+        .file_name()
+        .context("release-version-state path must name a file")?
+        .to_os_string();
+    lock_name.push(".lock");
+    let lock_path = parent.join(lock_name);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening release-version-state lock {}", lock_path.display()))?;
+    lock_file
+        .lock_exclusive()
+        .with_context(|| format!("locking release-version state {}", lock_path.display()))?;
+
+    let current = if path.exists() {
+        let bytes = read_bounded(path, MAX_RELEASE_VERSION_STATE_BYTES)?;
+        Some(serde_json::from_slice::<ReleaseVersionState>(&bytes)?)
+    } else {
+        None
+    };
+    let next = next_release_version_state(release, current.as_ref())?;
+    if current.as_ref() == Some(&next) {
+        return Ok(());
+    }
+    let mut bytes = serde_json::to_vec_pretty(&next)?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_RELEASE_VERSION_STATE_BYTES {
+        bail!("release-version state exceeds the {MAX_RELEASE_VERSION_STATE_BYTES} byte limit");
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .context("creating staged release-version-state file")?;
+    staged.write_all(&bytes)?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist(path)
+        .map_err(|error| error.error)
+        .context("atomically replacing release-version state")?;
+    Ok(())
+}
+
 fn verify(args: VerifyArgs) -> Result<()> {
     let release: mycelium_core::SignedRelease =
         serde_json::from_slice(&read_bounded(&args.release, MAX_RELEASE_DESCRIPTOR_BYTES)?)?;
@@ -648,6 +704,9 @@ fn verify(args: VerifyArgs) -> Result<()> {
     if pin.is_some() && state.is_some() {
         bail!("choose either --pin or --state, not both");
     }
+    if args.release_state.is_some() && pin.is_none() && state.is_none() {
+        bail!("--release-state requires an independently trusted --pin or active --state");
+    }
     if let Some(state) = &state {
         verify_trust_state_release(&release, state, &public_key)?;
     } else if let Some(pin) = &pin {
@@ -662,6 +721,9 @@ fn verify(args: VerifyArgs) -> Result<()> {
         .join(&release.payload.artifact.path);
     let artifact = read_bounded(&artifact_path, MAX_WASM_ARTIFACT_BYTES)?;
     verify_artifact(&release, &artifact)?;
+    if let Some(path) = &args.release_state {
+        update_release_version_state_file(path, &release)?;
+    }
     println!(
         "Verified {}@{}",
         release.payload.app.id, release.payload.app.version
@@ -674,11 +736,15 @@ fn verify(args: VerifyArgs) -> Result<()> {
             "The release matched active trust state at transition sequence {}.",
             state.sequence
         );
-        println!("Release rollback policy is not checked by this command.");
     } else {
         println!(
             "No app/key pin or trust state was supplied; publisher identity is not established by this command."
         );
+    }
+    if args.release_state.is_some() {
+        println!("The caller-maintained SemVer release floor was checked and updated.");
+    } else {
+        println!("Release-version rollback policy was not checked.");
     }
     Ok(())
 }
@@ -1401,6 +1467,23 @@ mod tests {
     }
 
     #[test]
+    fn verify_parser_accepts_release_version_state_option() {
+        assert!(Cli::try_parse_from([
+            "mycelium",
+            "verify",
+            "--release",
+            "release.json",
+            "--key",
+            "publisher.json",
+            "--pin",
+            "pin.json",
+            "--release-state",
+            "version-state.json",
+        ])
+        .is_ok());
+    }
+
+    #[test]
     fn run_parser_requires_core_paths_and_rejects_conflicting_trust_sources() {
         assert!(Cli::try_parse_from(["mycelium", "run"]).is_err());
         assert!(Cli::try_parse_from([
@@ -1623,6 +1706,68 @@ mod tests {
         assert!(publish_release_directory(&output, b"replacement", &release, &public_key).is_err());
         assert_eq!(fs::read(output.join("release.json")).unwrap(), original);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verify_can_initialize_release_floor_and_reject_a_downgrade() {
+        let dir = test_temp_dir("verify-release-floor");
+        fs::create_dir_all(&dir).unwrap();
+        let signing_key = SigningKey::from_bytes(&[77u8; 32]);
+        let wasm = b"release artifact bytes";
+        let make_release = |version: &str| {
+            sign_release(
+                ReleasePayload {
+                    format: RELEASE_FORMAT.into(),
+                    app: AppIdentity {
+                        id: "publisher.test".into(),
+                        name: "Test App".into(),
+                        version: version.into(),
+                    },
+                    abi: HOST_ABI.into(),
+                    target: "wasm32-unknown-unknown".into(),
+                    artifact: ArtifactDescriptor {
+                        path: "app.wasm".into(),
+                        media_type: "application/wasm".into(),
+                        size: wasm.len() as u64,
+                        sha256: artifact_sha256(wasm),
+                    },
+                    capabilities: vec![],
+                },
+                &signing_key,
+            )
+            .unwrap()
+        };
+        let (current_release, public_key) = make_release("2.0.0");
+        let pin = PublisherTrustPin {
+            format: TRUST_PIN_FORMAT.into(),
+            app_id: "publisher.test".into(),
+            key_id: public_key.key_id.clone(),
+        };
+        let pin_path = dir.join("pin.json");
+        fs::write(&pin_path, serde_json::to_vec(&pin).unwrap()).unwrap();
+        let state_path = dir.join("release-version-state.json");
+        let current_dir = dir.join("current");
+        publish_release_directory(&current_dir, wasm, &current_release, &public_key).unwrap();
+        let args_for = |release_dir: &Path| VerifyArgs {
+            release: release_dir.join("release.json"),
+            key: release_dir.join("publisher.public.json"),
+            pin: Some(pin_path.clone()),
+            state: None,
+            release_state: Some(state_path.clone()),
+        };
+        verify(args_for(&current_dir)).unwrap();
+        let saved: ReleaseVersionState =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(saved.version, "2.0.0");
+
+        let (older_release, _) = make_release("1.9.9");
+        let older_dir = dir.join("older");
+        publish_release_directory(&older_dir, wasm, &older_release, &public_key).unwrap();
+        assert!(verify(args_for(&older_dir)).is_err());
+        let after_rejected_downgrade: ReleaseVersionState =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(after_rejected_downgrade, saved);
         fs::remove_dir_all(dir).unwrap();
     }
 
