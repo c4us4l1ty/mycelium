@@ -81,8 +81,18 @@ jobs:
         working-directory: web-host
       - run: npx playwright install --with-deps chromium
         working-directory: web-host
-      - run: npm run test:e2e
+      - name: Run real-browser Phase 3 test
         working-directory: web-host
+        run: |
+          set +e
+          npm run test:e2e > /tmp/mycelium-browser-e2e.log 2>&1
+          result=$?
+          cat /tmp/mycelium-browser-e2e.log
+          if [ "$result" -ne 0 ]; then
+            details="$(tail -n 45 /tmp/mycelium-browser-e2e.log | tr '\n' ' ' | cut -c1-5000)"
+            echo "::error title=Browser E2E failure details::$details"
+            exit "$result"
+          fi
 
   msrv:
     name: Minimum supported Rust (1.88)
