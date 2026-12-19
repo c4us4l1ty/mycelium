@@ -190,7 +190,10 @@ fn c_sdk_framebuffer_fixture_runs_and_moves_through_the_reference_host() {
     let (release, key) = signed(&wasm);
     let startup = execute_release(&release, &key, &wasm).expect("execute compiled C guest");
     assert_eq!(startup.status, 0);
-    assert_eq!(startup.logs, vec!["C framebuffer fixture started".to_string()]);
+    assert_eq!(
+        startup.logs,
+        vec!["C framebuffer fixture started".to_string()]
+    );
     assert_eq!(
         startup.ui.as_deref(),
         Some(
@@ -205,20 +208,20 @@ fn c_sdk_framebuffer_fixture_runs_and_moves_through_the_reference_host() {
         &[24, 128, 220, 255]
     );
 
-    let event =
-        r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"move-right"}"#;
-    let moved = execute_release_with_events(
-        &release,
-        &key,
-        &wasm,
-        ExecutionLimits::default(),
-        &[event],
-    )
-    .expect("deliver move-right event to C framebuffer guest");
+    let event = r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"move-right"}"#;
+    let moved =
+        execute_release_with_events(&release, &key, &wasm, ExecutionLimits::default(), &[event])
+            .expect("deliver move-right event to C framebuffer guest");
     let frame = moved.frame.expect("C event handler submits updated frame");
     let moved_pixel = (4 * 8 + 4) * 4;
-    assert_eq!(&frame.rgba[moved_pixel..moved_pixel + 4], &[24, 128, 220, 255]);
-    assert_eq!(&frame.rgba[initial_pixel..initial_pixel + 4], &[0, 0, 0, 255]);
+    assert_eq!(
+        &frame.rgba[moved_pixel..moved_pixel + 4],
+        &[24, 128, 220, 255]
+    );
+    assert_eq!(
+        &frame.rgba[initial_pixel..initial_pixel + 4],
+        &[0, 0, 0, 255]
+    );
 }
 
 #[test]
