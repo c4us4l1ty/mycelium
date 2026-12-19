@@ -1,0 +1,485 @@
+const MAX_RELEASE_BYTES = 1 * 1024 * 1024;
+const MAX_KEY_BYTES = 16 * 1024;
+const MAX_WASM_BYTES = 128 * 1024 * 1024;
+const MAX_UI_BYTES = 32 * 1024;
+const MAX_LOG_BYTES = 8 * 1024;
+const CALL_TIMEOUT_MS = 5000;
+const UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+export function canonicalJson(value) {
+  if (value === null || typeof value === "boolean" || typeof value === "string") {
+    if (typeof value === "string") assertUnicodeScalars(value);
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || Object.is(value, -0)) {
+      throw new Error("signed JSON numbers must be safe canonical integers");
+    }
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (typeof value === "object") {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((key) => {
+      assertUnicodeScalars(key);
+      return `${JSON.stringify(key)}:${canonicalJson(value[key])}`;
+    }).join(",")}}`;
+  }
+  throw new Error("unsupported value in signed JSON");
+}
+
+function assertUnicodeScalars(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error("signed JSON contains an unpaired surrogate");
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new Error("signed JSON contains an unpaired surrogate");
+    }
+  }
+}
+
+function exactKeys(object, required, label) {
+  if (!object || typeof object !== "object" || Array.isArray(object)) throw new Error(`${label} must be an object`);
+  const got = Object.keys(object).sort();
+  const want = [...required].sort();
+  if (got.length !== want.length || got.some((key, i) => key !== want[i])) {
+    throw new Error(`${label} has missing or unknown fields`);
+  }
+}
+
+function expectString(value, label, min, max) {
+  if (typeof value !== "string" || value.length < min || value.length > max || new TextEncoder().encode(value).length > max) {
+    throw new Error(`${label} is invalid`);
+  }
+  assertUnicodeScalars(value);
+  return value;
+}
+
+export function rejectDuplicateJsonKeys(text) {
+  let offset = 0;
+  const isWhitespace = (char) => char === " " || char === "\t" || char === "\n" || char === "\r";
+  const whitespace = () => { while (isWhitespace(text[offset])) offset += 1; };
+  const stringToken = () => {
+    const start = offset;
+    if (text[offset++] !== '"') throw new Error("invalid JSON string");
+    while (offset < text.length) {
+      const char = text[offset++];
+      if (char === '"') return JSON.parse(text.slice(start, offset));
+      if (char === "\\") offset += 1;
+      if (offset > text.length) break;
+    }
+    throw new Error("invalid JSON string");
+  };
+  const value = (depth) => {
+    if (depth > 128) throw new Error("JSON nesting exceeds the browser-host limit");
+    whitespace();
+    if (text[offset] === "{") {
+      offset += 1;
+      whitespace();
+      const keys = new Set();
+      if (text[offset] === "}") { offset += 1; return; }
+      for (;;) {
+        whitespace();
+        const key = stringToken();
+        if (keys.has(key)) throw new Error("JSON object contains a duplicate field");
+        keys.add(key);
+        whitespace();
+        if (text[offset++] !== ":") throw new Error("invalid JSON object");
+        value(depth + 1);
+        whitespace();
+        const next = text[offset++];
+        if (next === "}") return;
+        if (next !== ",") throw new Error("invalid JSON object");
+      }
+    }
+    if (text[offset] === "[") {
+      offset += 1;
+      whitespace();
+      if (text[offset] === "]") { offset += 1; return; }
+      for (;;) {
+        value(depth + 1);
+        whitespace();
+        const next = text[offset++];
+        if (next === "]") return;
+        if (next !== ",") throw new Error("invalid JSON array");
+      }
+    }
+    if (text[offset] === '"') { stringToken(); return; }
+    const start = offset;
+    while (offset < text.length && !isWhitespace(text[offset]) && !",}]".includes(text[offset])) offset += 1;
+    if (offset === start) throw new Error("invalid JSON value");
+  };
+  value(0);
+  whitespace();
+  if (offset !== text.length) throw new Error("trailing data after JSON value");
+}
+
+function validHex(value, length) {
+  return typeof value === "string" && value.length === length && /^[0-9a-f]+$/.test(value);
+}
+
+export function validateRelease(release, publisher, pin) {
+  exactKeys(release, ["payload", "release_hash", "signature"], "release");
+  exactKeys(release.payload, ["format", "app", "abi", "target", "artifact", "capabilities"], "release payload");
+  exactKeys(release.payload.app, ["id", "name", "version"], "app identity");
+  exactKeys(release.payload.artifact, ["path", "media_type", "size", "sha256"], "artifact descriptor");
+  exactKeys(release.signature, ["algorithm", "key_id", "value"], "signature");
+  exactKeys(publisher, ["format", "key_id", "algorithm", "public_key"], "publisher key");
+
+  const payload = release.payload;
+  if (payload.format !== "mycelium.release.v0" || payload.abi !== "mycelium.host.v0" || payload.target !== "wasm32-unknown-unknown") {
+    throw new Error("unsupported release format, ABI, or target");
+  }
+  const appId = expectString(payload.app.id, "app ID", 3, 128);
+  if (!/^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$/.test(appId)) throw new Error("app ID must be publisher-qualified lowercase ASCII");
+  const appName = expectString(payload.app.name, "app name", 1, 120);
+  const appVersion = expectString(payload.app.version, "app version", 1, 64);
+  if (!appName.trim() || !appVersion.trim()) throw new Error("app name and version may not be blank");
+  const path = expectString(payload.artifact.path, "artifact path", 1, 240);
+  if (path.startsWith("/") || path.endsWith("/") || path.includes("\\") || path.includes(":") ||
+      !/^[A-Za-z0-9._~/-]+$/.test(path) || path.split("/").some((part) => !part || part === "." || part === "..")) {
+    throw new Error("artifact path must be a safe relative path");
+  }
+  if (payload.artifact.media_type !== "application/wasm" || !Number.isSafeInteger(payload.artifact.size) ||
+      payload.artifact.size < 1 || payload.artifact.size > MAX_WASM_BYTES || !validHex(payload.artifact.sha256, 64)) {
+    throw new Error("artifact descriptor is invalid or over the size limit");
+  }
+  if (!Array.isArray(payload.capabilities) || payload.capabilities.length > 64) throw new Error("capability manifest is invalid");
+  if (payload.capabilities.length !== 0) throw new Error("this web-host profile denies all requested capabilities");
+
+  if (release.signature.algorithm !== "Ed25519" || !validHex(release.signature.value, 128) ||
+      !validHex(release.release_hash, 64) || !validHex(release.signature.key_id, 64)) {
+    throw new Error("release signature fields are invalid");
+  }
+  if (publisher.format !== "mycelium.publisher-key.v0" || publisher.algorithm !== "Ed25519" ||
+      !validHex(publisher.public_key, 64) || !validHex(publisher.key_id, 64) ||
+      publisher.key_id !== release.signature.key_id) {
+    throw new Error("publisher key does not match the signed release");
+  }
+  if (!pin || pin.appId !== appId || pin.keyId !== publisher.key_id) {
+    throw new Error("release does not match the independently supplied app/key pin");
+  }
+  return { appId, artifactPath: path };
+}
+
+export async function verifySignedRelease(release, publisher, pin) {
+  const validated = validateRelease(release, publisher, pin);
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw new Error("WebCrypto is unavailable");
+  const rawKey = hexBytes(publisher.public_key);
+  const keyId = new Uint8Array(await subtle.digest("SHA-256", rawKey));
+  if ([...keyId].map((byte) => byte.toString(16).padStart(2, "0")).join("") !== publisher.key_id) {
+    throw new Error("publisher key fingerprint is inconsistent");
+  }
+  const payloadCanonical = new TextEncoder().encode(canonicalJson(release.payload));
+  const payloadHash = new Uint8Array(await subtle.digest("SHA-256", payloadCanonical));
+  const payloadHashHex = [...payloadHash].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  if (payloadHashHex !== release.release_hash) throw new Error("release digest does not match canonical payload");
+  let cryptoKey;
+  try { cryptoKey = await subtle.importKey("raw", rawKey, { name: "Ed25519" }, false, ["verify"]); }
+  catch { throw new Error("this browser does not provide WebCrypto Ed25519 support"); }
+  const validSignature = await subtle.verify(
+    { name: "Ed25519" }, cryptoKey, hexBytes(release.signature.value), payloadCanonical,
+  );
+  if (!validSignature) throw new Error("release signature is invalid");
+  return validated;
+}
+
+async function readBounded(response, limit, label) {
+  if (!response.ok || response.status !== 200) throw new Error(`${label} returned HTTP ${response.status}`);
+  const declared = response.headers.get("Content-Length");
+  if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > limit)) throw new Error(`${label} exceeds its size limit`);
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > limit) throw new Error(`${label} exceeds its size limit`);
+    return bytes;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      throw new Error(`${label} exceeds its size limit`);
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes;
+}
+
+async function fetchBytes(url, limit, label, signal) {
+  const response = await fetch(url, {
+    method: "GET", mode: "cors", credentials: "omit", redirect: "error", cache: "no-store",
+    referrerPolicy: "no-referrer", signal,
+  });
+  return readBounded(response, limit, label);
+}
+
+function hexBytes(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return bytes;
+}
+
+async function verifyAndLoad(originText, pin, signal) {
+  const origin = new URL(originText);
+  if (origin.protocol !== "https:" || origin.username || origin.password || origin.search || origin.hash) {
+    throw new Error("release origin must be an HTTPS directory URL without credentials, query, or fragment");
+  }
+  if (!origin.pathname.endsWith("/")) origin.pathname += "/";
+  const releaseBytes = await fetchBytes(new URL("release.json", origin), MAX_RELEASE_BYTES, "release descriptor", signal);
+  const keyBytes = await fetchBytes(new URL("publisher.public.json", origin), MAX_KEY_BYTES, "publisher key", signal);
+  let release;
+  let publisher;
+  try {
+    const releaseText = UTF8.decode(releaseBytes);
+    const keyText = UTF8.decode(keyBytes);
+    rejectDuplicateJsonKeys(releaseText);
+    rejectDuplicateJsonKeys(keyText);
+    release = JSON.parse(releaseText);
+    publisher = JSON.parse(keyText);
+  } catch (error) { throw new Error(`invalid release JSON: ${error.message}`); }
+  const { artifactPath } = await verifySignedRelease(release, publisher, pin);
+
+  const artifactUrl = new URL(artifactPath.split("/").map(encodeURIComponent).join("/"), origin);
+  if (artifactUrl.origin !== origin.origin || !artifactUrl.pathname.startsWith(origin.pathname)) {
+    throw new Error("artifact URL escaped the selected release origin");
+  }
+  const artifact = await fetchBytes(artifactUrl, MAX_WASM_BYTES, "Wasm artifact", signal);
+  if (artifact.byteLength !== release.payload.artifact.size) throw new Error("artifact size does not match signed descriptor");
+  const artifactHash = new Uint8Array(await crypto.subtle.digest("SHA-256", artifact));
+  const artifactHashHex = [...artifactHash].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  if (artifactHashHex !== release.payload.artifact.sha256) throw new Error("artifact digest does not match signed descriptor");
+  return { release, artifact };
+}
+
+export function sectionHasStartSection(wasm) {
+  if (wasm.length < 8 || wasm[0] !== 0 || wasm[1] !== 0x61 || wasm[2] !== 0x73 || wasm[3] !== 0x6d) {
+    throw new Error("artifact is not a Wasm module");
+  }
+  let offset = 8;
+  while (offset < wasm.length) {
+    const id = wasm[offset++];
+    let length = 0;
+    let shift = 0;
+    for (let index = 0; index < 5; index += 1) {
+      if (offset >= wasm.length) throw new Error("truncated Wasm section length");
+      const byte = wasm[offset++];
+      if (index === 4 && (byte & 0xf0) !== 0) throw new Error("invalid Wasm section length");
+      length |= (byte & 0x7f) << shift;
+      if ((byte & 0x80) === 0) break;
+      shift += 7;
+      if (index === 4) throw new Error("invalid Wasm section length");
+    }
+    const end = offset + (length >>> 0);
+    if (end > wasm.length || end < offset) throw new Error("Wasm section extends beyond the artifact");
+    if (id === 8) return true;
+    offset = end;
+  }
+  return false;
+}
+
+function setStatus(message, kind = "") {
+  const status = document.querySelector("#status");
+  status.textContent = message;
+  status.dataset.kind = kind;
+}
+
+export function validateUi(json) {
+  if (new TextEncoder().encode(json).length > MAX_UI_BYTES) throw new Error("guest UI output exceeds the size limit");
+  rejectDuplicateJsonKeys(json);
+  const ui = JSON.parse(json);
+  exactKeys(ui, ["abi", "title", "elements"], "UI envelope");
+  if (ui.abi !== "mycelium.ui.v0") throw new Error("unsupported UI ABI");
+  expectString(ui.title, "UI title", 1, 120);
+  if (!Array.isArray(ui.elements) || ui.elements.length > 48) throw new Error("UI element list is invalid or too large");
+  const ids = new Set();
+  for (const item of ui.elements) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("UI element must be an object");
+    if (item.type === "text") {
+      exactKeys(item, ["type", "text"], "text element");
+      expectString(item.text, "text element", 0, 4096);
+    } else if (item.type === "button") {
+      exactKeys(item, ["type", "id", "label", ...(Object.hasOwn(item, "disabled") ? ["disabled"] : [])], "button element");
+      checkUiId(item.id, ids);
+      expectString(item.label, "button label", 1, 256);
+      if (item.disabled !== undefined && typeof item.disabled !== "boolean") throw new Error("button disabled flag is invalid");
+    } else if (item.type === "input") {
+      const allowed = ["type", "id", "label", "input_type", "value", "placeholder", "required", "max_length"];
+      if (Object.keys(item).some((key) => !allowed.includes(key))) throw new Error("input element has unknown fields");
+      for (const key of ["type", "id", "label"]) if (!Object.hasOwn(item, key)) throw new Error("input element is missing a required field");
+      checkUiId(item.id, ids);
+      expectString(item.label, "input label", 1, 256);
+      if (item.input_type !== undefined && !["text", "email", "number"].includes(item.input_type)) throw new Error("input type is unsupported");
+      if (item.value !== undefined) expectString(item.value, "input value", 0, 4096);
+      if (item.placeholder !== undefined) expectString(item.placeholder, "input placeholder", 0, 256);
+      if (item.required !== undefined && typeof item.required !== "boolean") throw new Error("input required flag is invalid");
+      if (item.max_length !== undefined && (!Number.isInteger(item.max_length) || item.max_length < 1 || item.max_length > 4096)) throw new Error("input max_length is invalid");
+    } else throw new Error("unsupported UI element type");
+  }
+  return ui;
+}
+
+function checkUiId(id, ids) {
+  expectString(id, "UI element ID", 1, 64);
+  if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(id) || ids.has(id)) throw new Error("UI element ID is invalid or duplicated");
+  ids.add(id);
+}
+
+function renderUi(ui, sendEvent) {
+  const app = document.querySelector("#app");
+  const root = document.querySelector("#app-ui");
+  const title = document.querySelector("#app-title");
+  const canvas = document.querySelector("#app-frame");
+  title.textContent = ui.title;
+  root.replaceChildren();
+  const active = new Map();
+  for (const item of ui.elements) {
+    if (item.type === "text") {
+      const paragraph = document.createElement("p");
+      paragraph.textContent = item.text;
+      root.append(paragraph);
+    } else if (item.type === "button") {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = item.label;
+      button.disabled = item.disabled ?? false;
+      button.addEventListener("click", () => sendEvent({ abi: "mycelium.event.v0", type: "button_activate", target_id: item.id }));
+      root.append(button);
+      active.set(item.id, { type: "button", disabled: button.disabled });
+    } else {
+      const label = document.createElement("label");
+      label.append(document.createTextNode(item.label));
+      const input = document.createElement("input");
+      input.type = item.input_type ?? "text";
+      input.value = item.value ?? "";
+      input.placeholder = item.placeholder ?? "";
+      input.required = item.required ?? false;
+      input.maxLength = item.max_length ?? 4096;
+      input.addEventListener("change", () => sendEvent({ abi: "mycelium.event.v0", type: "input_change", target_id: item.id, value: input.value }));
+      label.append(input);
+      root.append(label);
+      active.set(item.id, { type: "input" });
+    }
+  }
+  app.hidden = false;
+  return active;
+}
+
+function renderFrame(message) {
+  const canvas = document.querySelector("#app-frame");
+  const context = canvas.getContext("2d", { alpha: false });
+  const { width, height, stride, rgba } = message;
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width > 4096 || height > 4096 ||
+      stride < width * 4 || stride * height > 16 * 1024 * 1024 || rgba.byteLength !== stride * height) {
+    throw new Error("frame output is invalid or exceeds the web-host limit");
+  }
+  canvas.width = width;
+  canvas.height = height;
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y += 1) pixels.set(new Uint8ClampedArray(rgba, y * stride, width * 4), y * width * 4);
+  context.putImageData(new ImageData(pixels, width, height), 0, 0);
+  canvas.hidden = false;
+}
+
+async function launch(origin, pin) {
+  if (typeof Worker === "undefined" || !globalThis.crypto?.subtle) throw new Error("this browser lacks required Worker or WebCrypto support");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30_000);
+  let verified;
+  try { verified = await verifyAndLoad(origin, pin, controller.signal); }
+  finally { clearTimeout(timeout); }
+  if (sectionHasStartSection(verified.artifact)) throw new Error("ABI v0 modules must not contain an implicit Wasm start section");
+  setStatus(`Verified ${verified.release.payload.app.id}@${verified.release.payload.app.version}; loading guest locally…`);
+  const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module", name: "mycelium-guest" });
+  window.currentGuestWorker = worker;
+  let activeUi = new Map();
+  let eventsEnabled = false;
+  let callTimer;
+  const armCallTimeout = () => {
+    clearTimeout(callTimer);
+    callTimer = setTimeout(() => {
+      worker.terminate();
+      setStatus("Guest exceeded the 5-second per-call wall-time limit; its worker was terminated.", "error");
+    }, CALL_TIMEOUT_MS);
+  };
+  const sendEvent = (event) => {
+    const target = activeUi.get(event.target_id);
+    if (!eventsEnabled || !target || (event.type === "button_activate" && (target.type !== "button" || target.disabled)) ||
+        (event.type === "input_change" && target.type !== "input")) {
+      setStatus("This event is unavailable or does not match the current guest UI.", "error");
+      return;
+    }
+    armCallTimeout();
+    worker.postMessage({ type: "event", event });
+  };
+  worker.onmessage = (event) => {
+    const message = event.data;
+    if (message.type === "started" || message.type === "event_done") {
+      clearTimeout(callTimer);
+      if (message.type === "started" && message.status !== 0) {
+        worker.terminate();
+        setStatus(`Guest startup failed with status ${message.status}.`, "error");
+        return;
+      }
+      if (message.type === "started") {
+        eventsEnabled = message.events === true;
+        setStatus(`Running ${verified.release.payload.app.id}@${verified.release.payload.app.version} locally; no persistent app cache was created${eventsEnabled ? "" : "; guest events are unavailable"}.`, "success");
+      }
+    } else if (message.type === "ui") {
+      try { activeUi = renderUi(validateUi(message.json), sendEvent); }
+      catch (error) { worker.terminate(); setStatus(error.message, "error"); }
+    } else if (message.type === "frame") {
+      try { renderFrame(message); }
+      catch (error) { worker.terminate(); setStatus(error.message, "error"); }
+    } else if (message.type === "log") {
+      console.info("Mycelium guest:", message.text);
+    } else if (message.type === "error") {
+      clearTimeout(callTimer);
+      worker.terminate();
+      setStatus(message.message, "error");
+    }
+  };
+  worker.onerror = () => { clearTimeout(callTimer); setStatus("Guest worker failed; it has been stopped.", "error"); };
+  worker.onmessageerror = () => { clearTimeout(callTimer); worker.terminate(); setStatus("Guest worker sent an unreadable message.", "error"); };
+  const guestBytes = verified.artifact;
+  worker.postMessage({ type: "init", bytes: guestBytes.buffer }, [guestBytes.buffer]);
+  armCallTimeout();
+  return worker;
+}
+
+function initPage() {
+  const params = new URLSearchParams(location.search);
+  for (const [id, param] of [["origin", "origin"], ["app-id", "appId"], ["key-id", "keyId"]]) {
+    const value = params.get(param);
+    if (value) document.getElementById(id).value = value;
+  }
+  document.querySelector("#launch-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    window.currentGuestWorker?.terminate();
+    window.currentGuestWorker = undefined;
+    const button = document.querySelector("#launch");
+    button.disabled = true;
+    document.querySelector("#app").hidden = true;
+    setStatus("Fetching and verifying signed release…");
+    try {
+      const appId = document.querySelector("#app-id").value.trim();
+      const keyId = document.querySelector("#key-id").value.trim();
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(appId) || !validHex(keyId, 64)) throw new Error("trusted app ID or key fingerprint is malformed");
+      await launch(document.querySelector("#origin").value.trim(), { appId, keyId });
+    } catch (error) {
+      setStatus(error.message || "Release could not be verified or launched.", "error");
+    } finally { button.disabled = false; }
+  });
+}
+
+if (typeof document !== "undefined") initPage();

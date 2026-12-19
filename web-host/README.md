@@ -1,0 +1,47 @@
+# Experimental browser host (ABI v0)
+
+This is an early website/subdomain launch path for releases built by Mycelium. It is static HTML/JavaScript with no third-party runtime dependencies. It is a testable prototype, not a production host or security certification.
+
+## Serve and launch
+
+Serve this directory over HTTPS (or `http://localhost` during local development). A release origin must expose `release.json`, `publisher.public.json`, and the signed artifact path. It may be on another origin only if that server allows CORS GET requests from the host page's origin; redirects are rejected. The release origin is never treated as a trust anchor.
+
+Open `index.html` and supply:
+
+- the release directory URL;
+- the app ID; and
+- the publisher key ID obtained independently, for example by comparing `mycelium fingerprint --key publisher.public.json` through a trusted channel.
+
+A developer page can link to a compatible host, or embed it in an iframe, with the same values in query parameters:
+
+```html
+<iframe
+  title="Demo app"
+  src="https://host.example/web-host/?origin=https%3A%2F%2Fpublisher.example%2Fapps%2Fdemo%2F&amp;appId=studio.demo&amp;keyId=TRUSTED_64_CHARACTER_KEY_ID"
+  sandbox="allow-scripts allow-same-origin"
+  referrerpolicy="no-referrer"></iframe>
+```
+
+The iframe example assumes the host is served from an origin different from its embedding page (for example, `runtime.example.com` embedded by `publisher.example.com`). The `allow-same-origin` sandbox token is needed by some browsers for the host's dedicated Worker; do not use this combination when the host and parent are same-origin, because the parent could undo the sandbox. For a self-hosted experience, put these static host files on a separate developer-controlled host/subdomain and set a restrictive response-header CSP. Adapt `connect-src` to the exact release origin and `frame-ancestors` to the exact embedding site; do not use a broad wildcard. The app must still be fetched at launch. The browser host has no persistent app cache.
+
+## What it checks and runs
+
+- Bounds release/key/artifact responses; refuses redirects and non-HTTPS release origins.
+- Rejects duplicate JSON object keys, unknown release fields, unsafe artifact paths, unsupported targets, and every non-empty capability request.
+- Checks an independently supplied `(app_id, key_id)` pin, hashes the public key and artifact, and verifies the canonical release payload with WebCrypto Ed25519 before guest compilation.
+- Rejects Wasm start sections and unknown imports/exports. Runs the guest in a dedicated Web Worker; applies a 5-second per-call termination timer and bounded log/UI/frame output.
+- Renders only validated text/buttons/inputs via DOM APIs (never guest HTML) and displays copied RGBA frames.
+
+## Explicit limitations
+
+The browser WebAssembly API does not expose function import/export signatures, and this prototype does not yet implement a full binary type-section validator. The Web Worker is a responsiveness boundary, not a substitute for browser/process isolation; this host does not enforce a hard Wasm memory maximum, fuel budget, event-rate policy, hardware rollback state, publisher key transitions, or revocation freshness. Calls that exceed its wall-time timer cause worker termination, but browser scheduling can affect the observed time. WebCrypto Ed25519 support is browser-dependent and unsupported browsers fail closed.
+
+No guest network, local storage, discovery, peer transfer, relay, persistent pinning, native launcher integration, mobile support, or email-login/HTTPS-backend capability is implemented here. Releases requesting any capability are rejected. A valid publisher signature proves the signed bytes came from the corresponding key; it does not establish that the app is safe. Do not use this prototype to run untrusted production apps or enter credentials.
+
+## Tests
+
+```sh
+npm test --prefix web-host
+```
+
+The Node tests cover canonicalization/validation edge cases and the Wasm start-section scan; they are not browser integration, cross-origin, or security tests. A browser conformance suite remains required before this host can satisfy the roadmap's Phase 3 exit gate.

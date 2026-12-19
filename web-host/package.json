@@ -1,0 +1,8 @@
+{
+  "name": "mycelium-experimental-web-host",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test host.test.js"
+  }
+}

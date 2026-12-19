@@ -57,6 +57,16 @@ jobs:
             npm exec --yes --package=ajv-cli@5.0.0 -- ajv compile --spec=draft2020 -s "$schema"
           done
 
+  web-host:
+    name: Browser host validation tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test --prefix web-host
+
   msrv:
     name: Minimum supported Rust (1.88)
     runs-on: ubuntu-latest
