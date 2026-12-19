@@ -124,6 +124,9 @@ struct RunArgs {
     /// Use trust state stored in the OS credential service.
     #[arg(long, conflicts_with_all = ["pin", "state"])]
     os_trust_store: bool,
+    /// Optional caller-maintained SemVer rollback floor (local file can be rolled back).
+    #[arg(long)]
+    release_state: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -471,6 +474,9 @@ fn build_host_command(args: &RunArgs, release_path: &Path, key_path: &Path) -> C
         command.arg("--state").arg(state);
     } else {
         command.arg("--os-trust-store");
+    }
+    if let Some(release_state) = &args.release_state {
+        command.arg("--release-state").arg(release_state);
     }
     command
 }
@@ -1278,6 +1284,7 @@ mod tests {
             pin,
             state,
             os_trust_store,
+            release_state: None,
         }
     }
 
@@ -1337,6 +1344,19 @@ mod tests {
         assert_eq!(
             forwarded.last().map(String::as_str),
             Some("--os-trust-store")
+        );
+    }
+
+    #[test]
+    fn run_forwards_optional_release_rollback_state() {
+        let mut args = run_args(Some("pins/trusted.json".into()), None, false);
+        args.release_state = Some("state/release-floor.json".into());
+        let forwarded: Vec<String> = local_command(&args)
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            forwarded.ends_with(&["--release-state".into(), "state/release-floor.json".into(),])
         );
     }
 
@@ -1420,6 +1440,8 @@ mod tests {
             "h",
             "--pin",
             "p",
+            "--release-state",
+            "versions.json",
         ])
         .is_ok());
         assert!(Cli::try_parse_from([

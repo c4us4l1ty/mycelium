@@ -8,6 +8,7 @@ pub const HOST_ABI: &str = "mycelium.host.v0";
 pub const PUBLISHER_KEY_FORMAT: &str = "mycelium.publisher-key.v0";
 pub const TRUST_PIN_FORMAT: &str = "mycelium.trust-pin.v0";
 pub const TRUST_STATE_FORMAT: &str = "mycelium.trust-state.v0";
+pub const RELEASE_VERSION_STATE_FORMAT: &str = "mycelium.release-version-state.v0";
 pub const KEY_TRANSITION_FORMAT: &str = "mycelium.key-transition.v0";
 pub const MAX_KEY_TRANSITION_SEQUENCE: u64 = 9_007_199_254_740_991;
 const KEY_TRANSITION_DOMAIN: &[u8] = b"mycelium.key-transition.v0\0";
@@ -100,6 +101,18 @@ pub struct PublisherTrustState {
     pub sequence: u64,
 }
 
+/// Caller-maintained floor for the newest accepted signed release.
+/// The state must be stored and updated atomically; it is not self-authenticating.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseVersionState {
+    pub format: String,
+    pub app_id: String,
+    pub version: String,
+    /// Release digest accepted at `version`, preventing same-version replacement.
+    pub release_hash: String,
+}
+
 /// A publisher-authorized transition from one signing key to its successor.
 /// `sequence` must be checked against monotonic state stored by the verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +150,14 @@ pub enum ReleaseError {
     InvalidTrustPin,
     #[error("trust state format, app identity, key identity, or sequence is invalid")]
     InvalidTrustState,
+    #[error("release-version state is invalid")]
+    InvalidReleaseVersionState,
+    #[error("app version must be a canonical semantic version when rollback state is enabled")]
+    InvalidReleaseVersion,
+    #[error("release version rollback rejected: candidate {candidate} is older than accepted {accepted}")]
+    ReleaseVersionRollback { accepted: String, candidate: String },
+    #[error("release version {version} conflicts with the previously accepted release digest")]
+    ReleaseVersionConflict { version: String },
     #[error("release hash does not match the canonical payload")]
     ReleaseHashMismatch,
     #[error("signature is not valid for this payload")]
@@ -262,6 +283,89 @@ impl PublisherTrustState {
         }
         Ok(())
     }
+}
+
+impl ReleaseVersionState {
+    /// Create an initial floor from an independently verified release.
+    pub fn from_verified_release(release: &SignedRelease) -> Result<Self, ReleaseError> {
+        release.payload.validate()?;
+        parse_canonical_version(&release.payload.app.version)?;
+        if !is_lowercase_hex(&release.release_hash, 64) {
+            return Err(ReleaseError::InvalidReleaseVersionState);
+        }
+        Ok(Self {
+            format: RELEASE_VERSION_STATE_FORMAT.into(),
+            app_id: release.payload.app.id.clone(),
+            version: release.payload.app.version.clone(),
+            release_hash: release.release_hash.clone(),
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), ReleaseError> {
+        if self.format != RELEASE_VERSION_STATE_FORMAT
+            || validate_app_id(&self.app_id).is_err()
+            || !is_lowercase_hex(&self.release_hash, 64)
+            || parse_canonical_version(&self.version).is_err()
+        {
+            return Err(ReleaseError::InvalidReleaseVersionState);
+        }
+        Ok(())
+    }
+}
+
+/// Reject a release older than the caller-maintained accepted release floor.
+/// A state file can itself be rolled back unless stored in a protected monotonic system.
+pub fn check_release_version(
+    release: &SignedRelease,
+    state: &ReleaseVersionState,
+) -> Result<(), ReleaseError> {
+    state.validate()?;
+    release.payload.validate()?;
+    if release.payload.app.id != state.app_id {
+        return Err(ReleaseError::AppIdentityMismatch);
+    }
+    let current = parse_canonical_version(&state.version)?;
+    let candidate = parse_canonical_version(&release.payload.app.version)?;
+    match candidate.cmp(&current) {
+        std::cmp::Ordering::Less => {
+            return Err(ReleaseError::ReleaseVersionRollback {
+                accepted: state.version.clone(),
+                candidate: release.payload.app.version.clone(),
+            });
+        }
+        std::cmp::Ordering::Equal if release.release_hash != state.release_hash => {
+            return Err(ReleaseError::ReleaseVersionConflict {
+                version: state.version.clone(),
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Compute the next release floor after the caller has authenticated the release
+/// and verified its artifact. Equal version+digest is idempotent; lower versions
+/// and same-version replacements are rejected.
+pub fn next_release_version_state(
+    release: &SignedRelease,
+    current: Option<&ReleaseVersionState>,
+) -> Result<ReleaseVersionState, ReleaseError> {
+    let next = ReleaseVersionState::from_verified_release(release)?;
+    if let Some(current) = current {
+        check_release_version(release, current)?;
+        if next.version == current.version {
+            return Ok(current.clone());
+        }
+    }
+    Ok(next)
+}
+
+fn parse_canonical_version(value: &str) -> Result<semver::Version, ReleaseError> {
+    let version = semver::Version::parse(value).map_err(|_| ReleaseError::InvalidReleaseVersion)?;
+    if version.to_string() != value {
+        return Err(ReleaseError::InvalidReleaseVersion);
+    }
+    Ok(version)
 }
 
 impl PublisherPublicKey {
@@ -646,6 +750,52 @@ mod tests {
             },
             capabilities: vec![],
         }
+    }
+
+    fn signed_version(version: &str, app_name: &str) -> (SignedRelease, PublisherPublicKey) {
+        let mut payload = payload();
+        payload.app.version = version.into();
+        payload.app.name = app_name.into();
+        sign_release(payload, &SigningKey::from_bytes(&[12u8; 32])).unwrap()
+    }
+
+    #[test]
+    fn release_version_state_accepts_higher_and_idempotent_releases() {
+        let (first, key) = signed_version("1.2.3", "Delivery Client");
+        let state = ReleaseVersionState::from_verified_release(&first).unwrap();
+        let (next, _) = signed_version("1.3.0", "Delivery Client");
+        verify_release(&next, &key).unwrap();
+        let advanced = next_release_version_state(&next, Some(&state)).unwrap();
+        assert_eq!(advanced.version, "1.3.0");
+        assert_eq!(
+            next_release_version_state(&first, Some(&state)).unwrap(),
+            state
+        );
+    }
+
+    #[test]
+    fn release_version_state_rejects_downgrades_and_same_version_replacements() {
+        let (first, _) = signed_version("2.0.0", "Delivery Client");
+        let state = ReleaseVersionState::from_verified_release(&first).unwrap();
+        let (older, _) = signed_version("1.9.9", "Delivery Client");
+        assert!(matches!(
+            check_release_version(&older, &state),
+            Err(ReleaseError::ReleaseVersionRollback { .. })
+        ));
+        let (replacement, _) = signed_version("2.0.0", "Different signed content");
+        assert!(matches!(
+            check_release_version(&replacement, &state),
+            Err(ReleaseError::ReleaseVersionConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn release_version_state_requires_canonical_semver() {
+        let (release, _) = signed_version("release-two", "Delivery Client");
+        assert!(matches!(
+            ReleaseVersionState::from_verified_release(&release),
+            Err(ReleaseError::InvalidReleaseVersion)
+        ));
     }
 
     #[test]

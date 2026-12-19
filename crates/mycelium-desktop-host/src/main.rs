@@ -4,23 +4,30 @@
 //! as HTML, and app identity/trust prompts remain host-owned.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use eframe::egui;
-use mycelium_core::{PublisherPublicKey, PublisherTrustPin, PublisherTrustState, SignedRelease};
+use fs2::FileExt;
+use mycelium_core::{
+    next_release_version_state, verify_artifact, verify_pinned_release_artifact,
+    verify_trust_state_release, PublisherPublicKey, PublisherTrustPin, PublisherTrustState,
+    ReleaseVersionState, SignedRelease,
+};
 use mycelium_host::{
     start_os_trust_state_session, start_pinned_session, start_trust_state_session, ExecutionOutput,
     GuestSession, SubmittedFrame,
 };
+use mycelium_trust_store::OsTrustStore;
 use serde_json::{json, Value};
 
 const MAX_RELEASE_BYTES: u64 = 1024 * 1024;
 const MAX_KEY_OR_PIN_BYTES: u64 = 16 * 1024;
 const MAX_WASM_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_RELEASE_VERSION_STATE_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,6 +50,9 @@ struct Args {
     /// Publisher public-key record matching the pin or trust state.
     #[arg(long)]
     key: PathBuf,
+    /// Optional caller-maintained SemVer rollback floor (not protected from file rollback).
+    #[arg(long)]
+    release_state: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -87,6 +97,18 @@ fn main() -> Result<()> {
         bail!("artifact size differs from the signed release descriptor");
     }
     let wasm = read_bounded(&wasm_path, MAX_WASM_BYTES)?;
+    if let Some(state_path) = &args.release_state {
+        check_and_update_release_version_state(
+            state_path,
+            &release,
+            pin.as_ref(),
+            trust_state.as_ref(),
+            args.os_trust_store,
+            &key,
+            &wasm,
+        )
+        .context("checking and updating the release-version floor")?;
+    }
     let session = if let Some(pin) = &pin {
         start_pinned_session(&release, pin, &key, &wasm)
             .context("verifying pinned release and starting guest")?
@@ -103,13 +125,19 @@ fn main() -> Result<()> {
     let app_name = release.payload.app.name.clone();
     let app_id = release.payload.app.id.clone();
     let app_version = release.payload.app.version.clone();
-    let trust_description = if pin.is_some() {
-        "independent app/key pin".to_string()
+    let publisher_trust_description = if pin.is_some() {
+        "independent app/key pin"
     } else if args.os_trust_store {
-        "OS credential store; no hardware rollback counter".to_string()
+        "OS credential store; no hardware rollback counter"
     } else {
-        "local trust-state file; rollback protection unavailable".to_string()
+        "local trust-state file; publisher-key rollback protection unavailable"
     };
+    let release_version_description = if args.release_state.is_some() {
+        "file-based SemVer floor; the state file itself can be rolled back"
+    } else {
+        "release-version rollback not enforced"
+    };
+    let trust_description = format!("{publisher_trust_description}; {release_version_description}");
 
     let app = DesktopHost::new(
         session,
@@ -126,6 +154,104 @@ fn main() -> Result<()> {
     )
     .map_err(|error| anyhow::anyhow!("running native Mycelium host window: {error:?}"))?;
     eprintln!("Mycelium host closed app {app_id}");
+    Ok(())
+}
+
+fn check_and_update_release_version_state(
+    state_path: &Path,
+    release: &SignedRelease,
+    pin: Option<&PublisherTrustPin>,
+    trust_state: Option<&PublisherTrustState>,
+    os_trust_store: bool,
+    key: &PublisherPublicKey,
+    wasm: &[u8],
+) -> Result<()> {
+    let parent = state_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).context("creating release-version-state directory")?;
+    let mut lock_name = state_path
+        .file_name()
+        .context("release-version-state path must name a file")?
+        .to_os_string();
+    lock_name.push(".lock");
+    let lock_path = parent.join(lock_name);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening release-version-state lock {}", lock_path.display()))?;
+    lock_file
+        .lock_exclusive()
+        .with_context(|| format!("locking release-version state {}", lock_path.display()))?;
+
+    if let Some(pin) = pin {
+        verify_pinned_release_artifact(release, pin, key, wasm)
+            .context("authenticating pinned release and artifact")?;
+    } else if let Some(state) = trust_state {
+        verify_trust_state_release(release, state, key)
+            .context("authenticating release against publisher trust state")?;
+        verify_artifact(release, wasm).context("verifying release artifact")?;
+    } else if os_trust_store {
+        let state = OsTrustStore::default()
+            .load(&release.payload.app.id)
+            .context("loading OS-backed publisher trust state")?
+            .context("no OS-backed trust state initialized for this app")?;
+        verify_trust_state_release(release, &state, key)
+            .context("authenticating release against OS-backed trust state")?;
+        verify_artifact(release, wasm).context("verifying release artifact")?;
+    } else {
+        bail!("provide exactly one publisher trust source before checking release rollback");
+    }
+
+    if !release.payload.capabilities.is_empty() {
+        bail!("the reference host does not support the release's declared capabilities");
+    }
+
+    let current = if state_path.exists() {
+        let bytes = read_bounded(state_path, MAX_RELEASE_VERSION_STATE_BYTES)?;
+        Some(
+            serde_json::from_slice::<ReleaseVersionState>(&bytes)
+                .context("parsing release-version state")?,
+        )
+    } else {
+        None
+    };
+    let next = next_release_version_state(release, current.as_ref())
+        .context("rejecting release rollback or same-version replacement")?;
+    if current.as_ref() != Some(&next) {
+        persist_release_version_state(state_path, &next)?;
+    }
+    Ok(())
+}
+
+fn persist_release_version_state(path: &Path, state: &ReleaseVersionState) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).context("creating release-version-state directory")?;
+    let mut bytes =
+        serde_json::to_vec_pretty(state).context("serializing release-version state")?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_RELEASE_VERSION_STATE_BYTES {
+        bail!("release-version state exceeds the {MAX_RELEASE_VERSION_STATE_BYTES} byte limit");
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .context("creating staged release-version-state file")?;
+    staged
+        .write_all(&bytes)
+        .context("writing staged release-version state")?;
+    staged
+        .as_file()
+        .sync_all()
+        .context("syncing staged release-version state")?;
+    staged
+        .persist(path)
+        .map_err(|error| error.error)
+        .context("atomically replacing release-version state")?;
     Ok(())
 }
 
@@ -417,7 +543,12 @@ fn frame_to_color_image(frame: &SubmittedFrame) -> Option<egui::ColorImage> {
 
 #[cfg(test)]
 mod tests {
-    use super::{frame_to_color_image, resolve_artifact};
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use mycelium_core::{
+        artifact_sha256, sign_release, AppIdentity, ArtifactDescriptor, CapabilityRequest,
+        ReleasePayload, HOST_ABI, RELEASE_FORMAT, TRUST_PIN_FORMAT,
+    };
     use mycelium_host::SubmittedFrame;
     use std::path::Path;
 
@@ -446,5 +577,128 @@ mod tests {
         let image = frame_to_color_image(&frame).expect("valid padded frame");
         assert_eq!(image.size, [1, 2]);
         assert_eq!(image.pixels.len(), 2);
+    }
+
+    fn signed_release(
+        version: &str,
+        name: &str,
+        wasm: &[u8],
+        key: &SigningKey,
+    ) -> (SignedRelease, PublisherPublicKey) {
+        sign_release(
+            ReleasePayload {
+                format: RELEASE_FORMAT.into(),
+                app: AppIdentity {
+                    id: "publisher.test".into(),
+                    name: name.into(),
+                    version: version.into(),
+                },
+                abi: HOST_ABI.into(),
+                target: "wasm32-unknown-unknown".into(),
+                artifact: ArtifactDescriptor {
+                    path: "app.wasm".into(),
+                    media_type: "application/wasm".into(),
+                    size: wasm.len() as u64,
+                    sha256: artifact_sha256(wasm),
+                },
+                capabilities: Vec::<CapabilityRequest>::new(),
+            },
+            key,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn release_version_floor_updates_atomically_and_rejects_downgrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("release-version-state.json");
+        let wasm = b"verified wasm bytes";
+        let signing_key = SigningKey::from_bytes(&[91u8; 32]);
+        let (first, publisher_key) = signed_release("1.2.0", "Example", wasm, &signing_key);
+        let pin = PublisherTrustPin {
+            format: TRUST_PIN_FORMAT.into(),
+            app_id: first.payload.app.id.clone(),
+            key_id: publisher_key.key_id.clone(),
+        };
+
+        check_and_update_release_version_state(
+            &state_path,
+            &first,
+            Some(&pin),
+            None,
+            false,
+            &publisher_key,
+            wasm,
+        )
+        .unwrap();
+        let saved: ReleaseVersionState = serde_json::from_slice(
+            &read_bounded(&state_path, MAX_RELEASE_VERSION_STATE_BYTES).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.version, "1.2.0");
+
+        let mut altered = first.clone();
+        altered.payload.app.name.push_str(" altered");
+        assert!(check_and_update_release_version_state(
+            &state_path,
+            &altered,
+            Some(&pin),
+            None,
+            false,
+            &publisher_key,
+            wasm,
+        )
+        .is_err());
+        let after_invalid_signature: ReleaseVersionState = serde_json::from_slice(
+            &read_bounded(&state_path, MAX_RELEASE_VERSION_STATE_BYTES).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_invalid_signature, saved);
+
+        let (older, _) = signed_release("1.1.9", "Example", wasm, &signing_key);
+        assert!(check_and_update_release_version_state(
+            &state_path,
+            &older,
+            Some(&pin),
+            None,
+            false,
+            &publisher_key,
+            wasm,
+        )
+        .is_err());
+        let still_saved: ReleaseVersionState = serde_json::from_slice(
+            &read_bounded(&state_path, MAX_RELEASE_VERSION_STATE_BYTES).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(still_saved, saved);
+
+        let (replacement, _) = signed_release("1.2.0", "Different content", wasm, &signing_key);
+        assert!(check_and_update_release_version_state(
+            &state_path,
+            &replacement,
+            Some(&pin),
+            None,
+            false,
+            &publisher_key,
+            wasm,
+        )
+        .is_err());
+
+        let (newer, _) = signed_release("1.3.0", "Example", wasm, &signing_key);
+        check_and_update_release_version_state(
+            &state_path,
+            &newer,
+            Some(&pin),
+            None,
+            false,
+            &publisher_key,
+            wasm,
+        )
+        .unwrap();
+        let updated: ReleaseVersionState = serde_json::from_slice(
+            &read_bounded(&state_path, MAX_RELEASE_VERSION_STATE_BYTES).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated.version, "1.3.0");
     }
 }

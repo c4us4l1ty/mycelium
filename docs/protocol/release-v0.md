@@ -50,4 +50,4 @@ The initial public-key record contains `format: mycelium.publisher-key.v0`, `alg
 - The release descriptor commits to content and requested capabilities. It does not attest that code is benign or that source corresponds to the binary.
 - A capability declaration is a request; each host must enforce or deny it.
 - v0 supports one core Wasm target and one ABI version. Other language targets require compatible compiler output/adapters.
-- Public-key lifecycle, ledger binding, multi-origin mirrors, rollback policy, persistent cache semantics, and remote execution are not yet implemented.
+- Public-key lifecycle, ledger binding, multi-origin mirrors, protected rollback resistance, persistent cache semantics, and remote execution are not yet implemented. An optional local SemVer rollback floor is described in `release-version-state-v0.md`; it is caller-maintained and can itself be rolled back.

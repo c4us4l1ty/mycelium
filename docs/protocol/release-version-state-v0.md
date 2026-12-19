@@ -1,0 +1,9 @@
+# Mycelium release-version state v0 (experimental)
+
+`mycelium.release-version-state.v0` is a caller-maintained per-app floor for the newest release accepted by a host. It contains the app ID, canonical SemVer version, and signed release payload digest. A host accepts a higher version, permits an identical version+digest retry, and rejects a lower version or a different release digest at the same version.
+
+The caller must first authenticate the release against an independent publisher pin or active trust state and verify the artifact bytes. The experimental desktop host serializes updates using an advisory lock file and atomically replaces the state record. Other implementations must provide equivalent serialization; atomic replacement alone does not prevent a stale writer from overwriting a newer version. The state is not self-authenticating. A normal file can be edited, deleted, copied from an older backup, or replaced by another process; this format alone is not rollback-resistant. Keep it in a protected store where possible. Even the OS credential store is not a hardware monotonic counter and may be reset or restored.
+
+This policy treats `app.version` as canonical Semantic Versioning only when the feature is enabled. Existing release descriptors are not otherwise changed. The first state initialization establishes the floor from the first authenticated, artifact-verified release that the caller chooses to accept; it cannot establish that this is the publisher's globally newest release. Publisher versioning discipline and a separate authenticated freshness/revocation mechanism remain necessary.
+
+The record schema is [`schema/release-version-state-v0.schema.json`](schema/release-version-state-v0.schema.json). Core comparison helpers are policy primitives; only a host that explicitly loads, checks, and atomically updates this record enforces the floor.
