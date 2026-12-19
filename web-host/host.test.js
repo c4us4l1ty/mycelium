@@ -357,6 +357,16 @@ test("signed release origins constrain launch location while legacy releases rem
   }
 });
 
+test("PDF targets and PDF artifacts are rejected by the browser release profile", () => {
+  const pdfTarget = structuredClone(release);
+  pdfTarget.payload.target = "application/pdf";
+  assert.throws(() => validateRelease(pdfTarget, publisher, pin), /unsupported release format, ABI, or target/);
+
+  const pdfArtifact = structuredClone(release);
+  pdfArtifact.payload.artifact.media_type = "application/pdf";
+  assert.throws(() => validateRelease(pdfArtifact, publisher, pin), /artifact descriptor is invalid/);
+});
+
 test("web host rejects capabilities, unsafe paths, and unrecognized fields", () => {
   const networkRelease = structuredClone(release);
   networkRelease.payload.capabilities = [{ type: "network_egress", origins: ["https://api.example"] }];

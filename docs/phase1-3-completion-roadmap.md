@@ -5,7 +5,7 @@
 ## Current baseline
 
 - **Phase 1 — portable core: substantial prototype, exit gate not yet established.** The repository has ABI v0, signed release verification, trust pins/transitions and optional rollback state, a Wasmi host with fuel/resource limits, Rust/C/C++ fixtures, and browser/native tests. A deterministic Rust/browser release-signature and artifact vector is now shared in CI; broader ABI conformance vectors across C/C++ and both hosts remain. Compiled C and C++ framebuffer fixtures now handle host input in the native host. Reproducibility evidence, deeper hostile-input fuzzing, and a reviewed capability/rollback/recovery policy remain open. Native network and persistent storage are deliberately unsupported today.
-- **Phase 2 — multiple manifestations: partial.** Small interactive C and C++ framebuffer fixtures run through native-host tests and real Chromium E2E, with button input moving a pixel. The compiled Rust SDK fixture now exercises the same framebuffer/input path in the native host, browser worker, and real Chromium. PDF/media is intentionally not an execution target. A supported browser/toolchain matrix and a PDF-safe compatibility/receipt decision still need explicit evidence. Chromium-only prototype evidence is not a supported-browser matrix.
+- **Phase 2 — multiple manifestations: partial.** Small interactive C and C++ framebuffer fixtures run through native-host tests and real Chromium E2E, with button input moving a pixel. The compiled Rust SDK fixture now exercises the same framebuffer/input path in the native host, browser worker, and real Chromium. PDF is explicitly inert-only, with no receipt emitter; the static compatibility report and release-validator rejection tests are recorded in [`pdf-compatibility-v0.md`](protocol/pdf-compatibility-v0.md). A supported browser/toolchain matrix and broader host/capability matrices remain open. Chromium-only prototype evidence is not a supported-browser matrix.
 - **Phase 3 — publishing and app-store-optional launch: prototype demonstrated in CI, not production-accepted.** The CLI stages local publishing output; direct HTTPS launch, the browser launcher/embed path, optional HTTPS discovery, and an OS-credential-store-backed native CLI catalog exist. There is no hosted public index, peer transport, mirror/relay failover, persistent/offline policy, or live developer-controlled deployment evidence. The catalog is a shortcut, not publisher trust or hardware rollback protection.
 
 ## Ordered work packages
@@ -15,7 +15,7 @@
 Before expanding features, record decisions in the protocol docs:
 
 1. **Supported v1 scope:** native and browser hosts; Rust plus one real C/C++ toolchain path; the exact ABI/runtime versions. Do not claim arbitrary source portability.
-2. **PDF policy:** static, inert receipt/handoff only. Decide whether to build a receipt emitter; if yes, test that it contains no guest code, script, active action, or executable polyglot. If no emitter is shipped, publish the same compatibility report as documentation and explicitly state that PDF is unsupported as an execution target.
+2. **PDF policy — decided:** no receipt emitter is shipped. PDF is not a release or execution target; [`pdf-compatibility-v0.md`](protocol/pdf-compatibility-v0.md) is the static compatibility report. Rust and browser release-validator tests reject PDF target/media-type substitutions. Any future emitter requires a separate reviewed proposal and inert-content tests.
 3. **Trust and release semantics:** canonical signed fields, key roles and recovery, version/rollback behavior, capability-diff behavior, and which source is authoritative. Keep chain authority for its later phase; do not let discovery, a DHT, or a peer become a trust anchor.
 4. **Test scope:** enumerate supported OS/browser/compiler/runtime versions and their CI owners. Unknown combinations must be labeled untested, not implicitly supported.
 
@@ -40,7 +40,7 @@ Before expanding features, record decisions in the protocol docs:
 4. Publish native/browser/PDF capability and security matrices: supported, unsupported, and untested capabilities; limits; known differences; and exact runtime/browser/compiler versions. PDF rows must explicitly be inert-only.
 5. Produce a compatibility report that tells an app requiring code execution/network/GPS it cannot run in an inert PDF profile; test any receipt/handoff output as data, never code.
 
-**Phase 2 exit evidence:** minimal interactive Rust, C, and C++ framebuffer fixtures now run through the native host, browser-worker harness, and real Chromium E2E with button-driven frame changes. Still required are a defined supported-browser/toolchain matrix, broader host/capability matrices, and the inert-PDF compatibility/receipt decision with unsupported cases visible.
+**Phase 2 exit evidence:** minimal interactive Rust, C, and C++ framebuffer fixtures now run through the native host, browser-worker harness, and real Chromium E2E with button-driven frame changes. Still required are a defined supported-browser/toolchain matrix and broader host/capability matrices. The inert-only PDF decision and compatibility report are documented; they do not make PDF an execution target.
 
 ### WP3 — Close the Phase 3 vertical slice on developer-controlled HTTPS
 
