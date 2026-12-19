@@ -105,7 +105,7 @@ struct RunArgs {
     #[arg(long)]
     release: PathBuf,
     /// Publisher public-key record expected by the supplied trust source.
-    #[arg(long)]
+    #[arg(long, visible_alias = "publisher-key")]
     key: PathBuf,
     /// Explicit path to the experimental native host executable.
     #[arg(long)]
@@ -1163,6 +1163,19 @@ mod tests {
             "s",
         ])
         .is_err());
+        assert!(Cli::try_parse_from([
+            "mycelium",
+            "run",
+            "--release",
+            "r",
+            "--publisher-key",
+            "k",
+            "--host-binary",
+            "h",
+            "--pin",
+            "p",
+        ])
+        .is_ok());
     }
 
     fn test_temp_dir(label: &str) -> PathBuf {
