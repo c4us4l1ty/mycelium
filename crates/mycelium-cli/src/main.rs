@@ -4,14 +4,16 @@ use ed25519_dalek::SigningKey;
 use fs2::FileExt;
 use mycelium_core::{
     advance_trust_state, artifact_sha256, next_release_version_state, sign_key_transition,
-    sign_release, verify_artifact, verify_key_transition, verify_pinned_release, verify_release,
-    verify_trust_state_release, AppIdentity, ArtifactDescriptor, CapabilityRequest,
-    PublisherPublicKey, PublisherTrustPin, PublisherTrustState, ReleasePayload,
-    ReleaseVersionState, SignedKeyTransition, HOST_ABI, RELEASE_FORMAT, TRUST_PIN_FORMAT,
+    sign_release, verify_artifact, verify_artifact_commitment, verify_key_transition,
+    verify_pinned_release, verify_release, verify_trust_state_release, AppIdentity,
+    ArtifactDescriptor, CapabilityRequest, PublisherPublicKey, PublisherTrustPin,
+    PublisherTrustState, ReleasePayload, ReleaseVersionState, SignedKeyTransition, HOST_ABI,
+    RELEASE_FORMAT, TRUST_PIN_FORMAT,
 };
 use mycelium_trust_store::OsTrustStore;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -516,8 +518,6 @@ fn stage_remote_release(origin: &str, args: &RunArgs) -> Result<PreparedRunInput
     let artifact_url = origin_resource_url(&base, &release.payload.artifact.path)?;
     let artifact_limit = usize::try_from(release.payload.artifact.size)
         .context("remote artifact size does not fit this host")?;
-    let wasm = fetch_bounded(&agent, &artifact_url, artifact_limit)?;
-    verify_artifact(&release, &wasm).context("verifying downloaded artifact bytes")?;
 
     let staging = TempDir::new().context("creating transient remote-release staging directory")?;
     let release_path = staging.path().join("release.json");
@@ -533,7 +533,10 @@ fn stage_remote_release(origin: &str, args: &RunArgs) -> Result<PreparedRunInput
     if let Some(parent) = artifact_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    write_new_file(&artifact_path, &wasm, 0o600)?;
+    let (artifact_size, artifact_digest) =
+        fetch_bounded_to_file(&agent, &artifact_url, artifact_limit, &artifact_path)?;
+    verify_artifact_commitment(&release, artifact_size, &artifact_digest)
+        .context("verifying streamed artifact size and digest")?;
 
     Ok(PreparedRunInputs {
         release_path,
@@ -629,6 +632,66 @@ fn fetch_bounded(agent: &ureq::Agent, url: &Url, limit: usize) -> Result<Vec<u8>
         bail!("response from {url} exceeds the {limit} byte limit");
     }
     Ok(bytes)
+}
+
+fn fetch_bounded_to_file(
+    agent: &ureq::Agent,
+    url: &Url,
+    limit: usize,
+    path: &Path,
+) -> Result<(u64, String)> {
+    let response = agent
+        .get(url.as_str())
+        .call()
+        .with_context(|| format!("fetching {url}"))?;
+    if response.status() != 200 {
+        bail!("fetching {url} returned HTTP status {}", response.status());
+    }
+    if let Some(content_length) = response.header("Content-Length") {
+        let declared = content_length
+            .parse::<u64>()
+            .context("invalid artifact Content-Length header")?;
+        if declared > limit as u64 {
+            bail!("artifact response declares {declared} bytes, above the {limit} byte limit");
+        }
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("creating staged artifact {}", path.display()))?;
+    let (size, digest) = copy_bounded_and_hash(response.into_reader(), &mut file, limit)
+        .with_context(|| format!("streaming bounded artifact from {url}"))?;
+    file.flush().context("flushing staged artifact")?;
+    file.sync_all().context("syncing staged artifact")?;
+    Ok((size, digest))
+}
+
+fn copy_bounded_and_hash<R: Read, W: Write>(
+    reader: R,
+    writer: &mut W,
+    limit: usize,
+) -> Result<(u64, String)> {
+    let limit_u64 = u64::try_from(limit).context("artifact size limit does not fit u64")?;
+    let mut reader = reader.take(limit_u64.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total
+            .checked_add(read as u64)
+            .context("streamed artifact size overflow")?;
+        if total > limit_u64 {
+            bail!("artifact stream exceeds the {limit} byte limit");
+        }
+        writer.write_all(&buffer[..read])?;
+        hasher.update(&buffer[..read]);
+    }
+    Ok((total, hex::encode(hasher.finalize())))
 }
 
 fn update_release_version_state_file(
@@ -1769,6 +1832,26 @@ mod tests {
             serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
         assert_eq!(after_rejected_downgrade, saved);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bounded_stream_hashes_incrementally_and_rejects_oversize() {
+        let input = b"streamed artifact";
+        let mut output = Vec::new();
+        let (size, digest) =
+            copy_bounded_and_hash(std::io::Cursor::new(input), &mut output, input.len()).unwrap();
+        assert_eq!(size, input.len() as u64);
+        assert_eq!(digest, artifact_sha256(input));
+        assert_eq!(output, input);
+
+        let mut rejected_output = Vec::new();
+        assert!(copy_bounded_and_hash(
+            std::io::Cursor::new(input),
+            &mut rejected_output,
+            input.len() - 1,
+        )
+        .is_err());
+        assert!(rejected_output.is_empty());
     }
 
     #[test]

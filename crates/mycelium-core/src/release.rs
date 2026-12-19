@@ -610,11 +610,22 @@ pub fn verify_trust_state_release(
 /// Call [`verify_release`] with an independently trusted publisher key as well;
 /// this function only checks the artifact commitment and does not authenticate it.
 pub fn verify_artifact(release: &SignedRelease, artifact: &[u8]) -> Result<(), ReleaseError> {
+    verify_artifact_commitment(release, artifact.len() as u64, &artifact_sha256(artifact))
+}
+
+/// Verify a streaming artifact's byte count and lowercase SHA-256 digest without
+/// retaining the artifact in memory. The release signature must be authenticated
+/// separately before relying on this check.
+pub fn verify_artifact_commitment(
+    release: &SignedRelease,
+    actual_size: u64,
+    actual_sha256: &str,
+) -> Result<(), ReleaseError> {
     release.payload.validate()?;
-    if artifact.len() as u64 != release.payload.artifact.size {
+    if actual_size != release.payload.artifact.size {
         return Err(ReleaseError::ArtifactSizeMismatch);
     }
-    if artifact_sha256(artifact) != release.payload.artifact.sha256 {
+    if actual_sha256 != release.payload.artifact.sha256 {
         return Err(ReleaseError::ArtifactDigestMismatch);
     }
     Ok(())
@@ -1015,6 +1026,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[11u8; 32]);
         let (release, public_key) = sign_release(payload, &key).unwrap();
         verify_release_artifact(&release, &public_key, bytes).unwrap();
+        verify_artifact_commitment(&release, bytes.len() as u64, &artifact_sha256(bytes)).unwrap();
 
         assert!(matches!(
             verify_artifact(&release, b"wrong size"),
@@ -1022,6 +1034,10 @@ mod tests {
         ));
         assert!(matches!(
             verify_artifact(&release, b"test WASM"),
+            Err(ReleaseError::ArtifactDigestMismatch)
+        ));
+        assert!(matches!(
+            verify_artifact_commitment(&release, bytes.len() as u64, &"0".repeat(64)),
             Err(ReleaseError::ArtifactDigestMismatch)
         ));
     }
