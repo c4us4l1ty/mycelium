@@ -20,6 +20,16 @@ jobs:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - name: Record native toolchain reference versions
+        run: |
+          {
+            echo '### Native toolchain reference'
+            echo '```text'
+            rustc --version --verbose
+            clang --version | head -n 1
+            clang++ --version | head -n 1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - run: cargo fmt --all -- --check
       - run: cargo rustc -p mycelium-rust-guest-fixture --target wasm32-unknown-unknown -- -C link-arg=--max-memory=67108864
       - name: Build C and C++ WebAssembly guest fixtures

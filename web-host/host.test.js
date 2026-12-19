@@ -371,7 +371,9 @@ test("web host rejects capabilities, unsafe paths, and unrecognized fields", () 
   const networkRelease = structuredClone(release);
   networkRelease.payload.capabilities = [{ type: "network_egress", origins: ["https://api.example"] }];
   assert.deepEqual(validateRelease(networkRelease, publisher, pin).networkOrigins, ["https://api.example"]);
-  for (const origins of [["http://api.example"], ["https://localhost"], ["https://127.0.0.1"],
+  for (const origins of [["http://api.example"], ["https://localhost"], ["https://localhost."],
+    ["https://runtime.local."], ["https://service.lan"], ["https://service.home.arpa"],
+    ["https://127.0.0.1"], ["https://127.1"], ["https://2130706433"], ["https://[::1]"],
     ["https://api.example", "https://api.example"]]) {
     const denied = structuredClone(release);
     denied.payload.capabilities = [{ type: "network_egress", origins }];
@@ -850,6 +852,47 @@ test("browser HTTPS capability enforces grants, bounds, CORS, and credential-fre
     type: "init", bytes: wrongOriginGuest.buffer, networkOrigins: ["https://api.example"],
   } });
   assert.match(wrongOriginMessages[0].message, /outside the granted HTTPS origins/);
+});
+
+test("browser worker refuses loopback, private, link-local, metadata, and local DNS targets before fetch", async () => {
+  const workerSource = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
+  const targets = [
+    "https://127.0.0.1/", "https://127.1/", "https://2130706433/", "https://0x7f000001/",
+    "https://10.0.0.1/", "https://172.16.0.1/", "https://192.168.1.1/", "https://169.254.169.254/",
+    "https://[::1]/", "https://[::]/", "https://[fe80::1]/", "https://[fc00::1]/",
+    "https://localhost./", "https://service.local./", "https://service.internal/",
+    "https://service.lan/", "https://service.home.arpa/", "https://service.corp/",
+  ];
+  for (const target of targets) {
+    const messages = [];
+    let fetchCount = 0;
+    const self = {};
+    vm.runInContext(workerSource, vm.createContext({
+      self,
+      postMessage: (message) => messages.push(message),
+      WebAssembly,
+      TextDecoder,
+      TextEncoder,
+      Uint8Array,
+      Number,
+      Error,
+      URL,
+      AbortController,
+      Date,
+      setTimeout,
+      clearTimeout,
+      fetch: async () => { fetchCount += 1; throw new Error("must not fetch a private destination"); },
+    }));
+    const url = new URL(target);
+    const guest = guestWithNetworkRequest({
+      abi: "mycelium.network-request.v0", type: "request", request_id: "blocked-target",
+      url: url.href, method: "GET",
+    });
+    await self.onmessage({ data: { type: "init", bytes: guest.buffer, networkOrigins: [url.origin] } });
+    assert.equal(messages.some((message) => message.type === "error" && /outside the granted HTTPS origins/.test(message.message)), true,
+      `expected target to fail closed: ${target}`);
+    assert.equal(fetchCount, 0, `blocked target must not reach fetch: ${target}`);
+  }
 });
 
 test("browser worker bounds and forwards guest logs, UI, and RGBA frames", async () => {

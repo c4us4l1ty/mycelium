@@ -123,8 +123,13 @@ export function rejectDuplicateJsonKeys(text) {
 }
 
 function isLocalOrIpHost(hostname) {
-  return hostname.startsWith("[") || /^\d+(?:\.\d+){3}$/.test(hostname) || hostname === "localhost" ||
-    hostname.endsWith(".localhost") || hostname.endsWith(".local") || hostname.endsWith(".internal");
+  // URL canonicalization folds alternate IPv4 spellings (127.1, integer, hex,
+  // octal) into dotted decimal. Block all IP literals, not only private ranges;
+  // this is defense in depth and does not constrain DNS resolution/rebinding.
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  return host.startsWith("[") || /^\d+(?:\.\d+){3}$/.test(host) ||
+    host === "localhost" || host.endsWith(".localhost") ||
+    [".local", ".internal", ".lan", ".home", ".home.arpa", ".corp", ".intranet"].some((suffix) => host.endsWith(suffix));
 }
 
 function validHex(value, length) {

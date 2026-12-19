@@ -167,6 +167,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
   let publishedDirectory;
   let artifact;
   let failRelease = false;
+  let redirectEgress = false;
   let stallArtifact = false;
   let stalledArtifactCount = 0;
   let interruptedArtifactBytes = 0;
@@ -249,6 +250,13 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     for await (const chunk of request) chunks.push(chunk);
     const body = Buffer.concat(chunks).toString("utf8");
     backendRequests.push({ method: request.method, url: request.url, headers: request.headers, body });
+    if (redirectEgress) {
+      send(response, 302, "redirect fixture", {
+        ...cors,
+        Location: `https://publisher.test:${publisherPort}/redirect-sink`,
+      });
+      return;
+    }
     send(response, 200, JSON.stringify({ authenticated: true, token: "fixture-session-token" }), {
       ...cors,
       "Content-Type": "application/json",
@@ -369,8 +377,17 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     const denialTransferStart = publisherTransfers.length;
     await page.locator("#launch").click();
     await page.locator("#network-consent").waitFor({ state: "visible" });
-    await page.locator("#network-consent").getByRole("button", { name: "Cancel launch" }).click();
+    const consentDialog = page.getByRole("dialog", { name: "Network access request" });
+    assert.equal(await consentDialog.count(), 1, "network consent must have an accessible dialog name");
+    assert.match(await page.locator("#network-consent-description").innerText(), /Phase 3 Test Fixture.*requests HTTPS access/);
+    assert.deepEqual(await page.locator("#network-consent-origins li").allInnerTexts(), [apiOrigin],
+      "consent must expose the exact signed origin in text");
+    await page.keyboard.press("Escape");
     await waitUntil(async () => (await page.locator("#status").innerText()).includes("not granted"));
+    assert.equal(await page.locator("#network-consent").evaluate((dialog) => dialog.open), false,
+      "Escape must dismiss the modal capability prompt");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "launch",
+      "keyboard dismissal should restore focus to the launch control");
     assert.match(await page.locator("#status").innerText(), /not granted/);
     assert.equal(backendRequests.length, 0, "denied capability must make no backend request");
     assert.deepEqual(publisherTransfers.slice(denialTransferStart).map((transfer) => transfer.path).sort(),
@@ -546,6 +563,21 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await waitUntil(() => hostileMessages.some((message) => message.includes("frame-ancestors")));
     assert(hostileMessages.some((message) => message.includes("frame-ancestors")), "unlisted embedding origins must be blocked by CSP");
 
+    // A real HTTPS 302 toward a different origin must fail at Fetch redirect:error, without reaching the target.
+    redirectEgress = true;
+    const redirectPage = await context.newPage();
+    await redirectPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+    await redirectPage.locator("#key-id").fill(keyId);
+    await redirectPage.locator("#launch").click();
+    await redirectPage.locator("#network-consent").waitFor({ state: "visible" });
+    await redirectPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
+    await redirectPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo"));
+    await waitUntil(() => backendRequests.length === 4);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(publisherRequests.includes("/redirect-sink"), false,
+      "redirect target must not receive a follow-up request from the guest network capability");
+    redirectEgress = false;
+
     // Cold launch has no artifact cache: the publisher is fetched again. A 503 leaves the app stopped.
     const backendRequestsBeforeOutage = backendRequests.length;
     failRelease = true;
@@ -561,13 +593,13 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
 
     const measuredTransfers = publisherTransfers.slice(transferByteStart);
     const artifactTransfers = measuredTransfers.filter((transfer) => transfer.path.endsWith("app.wasm")).length;
-    assert.equal(artifactTransfers, 5,
-      "three successful launches plus failed-startup and tampered fixtures transfer artifacts, but only the three successful guests run");
-    assert.equal(measuredTransfers.length, 21,
-      "three successful launches, failed-startup and tampered attempts transfer artifacts; canceled-consent, stale, and interrupted attempts stop after metadata");
+    assert.equal(artifactTransfers, 6,
+      "four successful worker starts plus failed-startup and tampered fixtures transfer artifacts; only four workers start");
+    assert.equal(measuredTransfers.length, 24,
+      "four successful launches, failed-startup and tampered attempts transfer artifacts; canceled-consent, stale, and interrupted attempts stop after metadata");
     const completedResponseBytes = measuredTransfers.reduce((total, transfer) => total + transfer.size, 0);
     assert(completedResponseBytes > 0);
-    console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; 3 guests started, failed-startup egress/UI suppressed, tampered artifact rejected; ${completedResponseBytes} complete publisher-response bytes counted (stale/interrupted metadata included, partial bytes excluded); canceled after ${interruptedArtifactBytes}/${artifact.byteLength} artifact bytes; rollback, offline, and 503 failed closed; no artifact cache reused.`);
+    console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; 4 guests started (3 backend responses succeeded, redirect blocked), failed-startup egress/UI suppressed, tampered artifact rejected; ${completedResponseBytes} complete publisher-response bytes counted (stale/interrupted metadata included, partial bytes excluded); canceled after ${interruptedArtifactBytes}/${artifact.byteLength} artifact bytes; rollback, offline, and 503 failed closed; no artifact cache reused.`);
 
     if (process.env.MYCELIUM_CPP_FIXTURE_WASM) {
       const backendRequestsBeforeCppFixture = backendRequests.length;
