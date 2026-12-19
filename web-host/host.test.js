@@ -5,6 +5,7 @@ import vm from "node:vm";
 import {
   assertSelectedReleaseOrigin,
   canonicalJson,
+  compareSemver,
   rejectDuplicateJsonKeys,
   sectionHasStartSection,
   validateRelease,
@@ -141,6 +142,16 @@ test("launcher shortcuts normalize HTTPS origins without becoming trust state", 
   assert.throws(() => normalizeReleaseOrigin("http://publisher.example/apps/demo/"), /HTTPS/);
   assert.throws(() => normalizeReleaseOrigin("https://user:secret@publisher.example/apps/demo/"), /HTTPS/);
   assert.throws(() => validateShortcut({ name: "Demo", appId: "demo", origin: "https://publisher.example/" }), /app ID/);
+});
+
+test("browser rollback checker orders canonical SemVer and rejects malformed versions", () => {
+  assert.equal(compareSemver("1.2.3", "1.2.3+build.7"), 0);
+  assert.equal(compareSemver("1.2.4", "1.2.3"), 1);
+  assert.equal(compareSemver("1.2.3-rc.2", "1.2.3-rc.10"), -1);
+  assert.equal(compareSemver("1.2.3", "1.2.3-rc.10"), 1);
+  assert.equal(compareSemver("1.2.3-alpha", "1.2.3-alpha.1"), -1);
+  assert.throws(() => compareSemver("01.2.3", "1.2.3"), /canonical SemVer/);
+  assert.throws(() => compareSemver("1.2.3-01", "1.2.3"), /noncanonical/);
 });
 
 test("canonical JSON sorts object keys and preserves array order", () => {

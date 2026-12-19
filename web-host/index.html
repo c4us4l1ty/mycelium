@@ -25,7 +25,10 @@
           <input id="key-id" type="text" required autocomplete="off" spellcheck="false" placeholder="64-character SHA-256 fingerprint">
         </label>
       </div>
-      <button id="launch" type="submit">Verify and launch</button>
+      <div class="row">
+        <button id="launch" type="submit">Verify and launch</button>
+        <button id="cancel-launch" type="button" hidden>Cancel transfer</button>
+      </div>
       <p class="hint">Enter the app ID and key fingerprint from a source independent of the release directory. Do not trust a key merely because it was downloaded beside the app.</p>
     </form>
     <section id="status" role="status" aria-live="polite">No app is running.</section>

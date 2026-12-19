@@ -142,10 +142,13 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
   let hostOrigin;
   let appOrigin;
   let apiOrigin;
+  let hostCsp;
   let releaseEnvelope;
   let publisherRecord;
   let artifact;
   let failRelease = false;
+  let stallArtifact = false;
+  let stalledArtifactCount = 0;
 
   const hostServer = createServer(tls, (request, response) => {
     const pathname = new URL(request.url, "https://runtime.test").pathname;
@@ -157,7 +160,12 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       return;
     }
     const type = extname(file) === ".js" ? "text/javascript" : extname(file) === ".css" ? "text/css" : "text/html";
-    send(response, 200, readFileSync(file), { "Content-Type": `${type}; charset=utf-8` });
+    send(response, 200, readFileSync(file), {
+      "Content-Type": `${type}; charset=utf-8`,
+      "Content-Security-Policy": hostCsp,
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    });
   });
   const hostPort = await listen(hostServer);
   hostOrigin = `https://runtime.test:${hostPort}`;
@@ -181,6 +189,12 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       publisherTransfers.push({ path: url.pathname, size: bytes.byteLength });
       send(response, 200, bytes, { ...cors, "Content-Type": "application/json" });
     } else if (url.pathname.endsWith("/app.wasm")) {
+      if (stallArtifact) {
+        stalledArtifactCount += 1;
+        response.writeHead(200, { "Content-Length": artifact.byteLength, ...cors, "Content-Type": "application/wasm" });
+        response.write(artifact.subarray(0, Math.max(1, Math.floor(artifact.byteLength / 3))));
+        return; // Keep the response open until the browser's explicit cancellation aborts it.
+      }
       publisherTransfers.push({ path: url.pathname, size: artifact.byteLength });
       send(response, 200, artifact, { ...cors, "Content-Type": "application/wasm" });
     } else if (url.pathname === "/embed") {
@@ -198,6 +212,11 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
 
   const apiServer = createServer(tls, async (request, response) => {
     const cors = corsHeaders(hostOrigin);
+    if (request.url === "/bad-embed") {
+      send(response, 200, `<!doctype html><title>Untrusted parent</title><iframe src="${hostOrigin}/index.html"></iframe>`,
+        { "Content-Type": "text/html; charset=utf-8" });
+      return;
+    }
     if (request.method === "OPTIONS") {
       send(response, 204, "", cors);
       return;
@@ -213,6 +232,18 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
   });
   const apiPort = await listen(apiServer);
   apiOrigin = `https://api.test:${apiPort}`;
+  hostCsp = [
+    "default-src 'none'",
+    "script-src 'self' 'wasm-unsafe-eval'",
+    "style-src 'self'",
+    "worker-src 'self'",
+    `connect-src 'self' ${new URL(appOrigin).origin} ${apiOrigin}`,
+    "img-src 'self' data:",
+    "object-src 'none'",
+    "base-uri 'none'",
+    `frame-ancestors ${new URL(appOrigin).origin}`,
+    "form-action 'self'",
+  ].join("; ");
 
   artifact = networkGuest(apiOrigin);
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -238,16 +269,21 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     capabilities: [{ type: "network_egress", origins: [apiOrigin] }],
     origins: [appOrigin],
   };
-  const canonical = Buffer.from(canonicalJson(payload));
-  releaseEnvelope = {
-    payload,
-    release_hash: createHash("sha256").update(canonical).digest("hex"),
-    signature: {
-      algorithm: "Ed25519",
-      key_id: keyId,
-      value: sign(null, canonical, privateKey).toString("hex"),
-    },
+  const signedReleaseAt = (version) => {
+    const signedPayload = structuredClone(payload);
+    signedPayload.app.version = version;
+    const canonical = Buffer.from(canonicalJson(signedPayload));
+    return {
+      payload: signedPayload,
+      release_hash: createHash("sha256").update(canonical).digest("hex"),
+      signature: {
+        algorithm: "Ed25519",
+        key_id: keyId,
+        value: sign(null, canonical, privateKey).toString("hex"),
+      },
+    };
   };
+  releaseEnvelope = signedReleaseAt("0.1.0");
 
   let browser;
   try {
@@ -273,6 +309,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await page.getByRole("button", { name: "Save shortcut" }).click();
     await page.getByRole("link", { name: "Open release" }).click();
     await page.locator("#key-id").fill(keyId);
+    assert.equal(publisherRequests.length, 0, "saving/searching shortcuts must not fetch or cache unchosen apps");
 
     await page.locator("#launch").click();
     await page.locator("#network-consent").waitFor({ state: "visible" });
@@ -283,11 +320,15 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
 
     const transferStart = publisherRequests.length;
     const transferByteStart = publisherTransfers.length;
+    const firstLaunchStart = Date.now();
     await page.locator("#launch").click();
     await page.locator("#network-consent").waitFor({ state: "visible" });
     await page.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
     await page.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo"));
     await page.waitForFunction(() => document.querySelector("#status").textContent.includes("locally"));
+    const firstColdStartMs = Date.now() - firstLaunchStart;
+    assert.equal(await page.evaluate(() => localStorage.getItem("mycelium.version-floor.v0:studio.phase3.demo")), "0.1.0",
+      "a verified launch should persist the browser's best-effort version floor");
     await waitUntil(() => guestLogs.some((line) => line.includes("fixture-session-token")));
     // The response is logged only from the guest's mycelium_event callback.
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -300,12 +341,58 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       "/apps/demo/app.wasm", "/apps/demo/publisher.public.json", "/apps/demo/release.json",
     ]);
 
+    // Accept a signed update, then prove a later-served older release is rejected by the local high-water mark.
+    releaseEnvelope = signedReleaseAt("0.2.0");
+    await page.locator("#launch").click();
+    await page.locator("#network-consent").waitFor({ state: "visible" });
+    await page.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
+    await page.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.2.0"));
+    await waitUntil(() => backendRequests.length === 2);
+    assert.equal(await page.evaluate(() => localStorage.getItem("mycelium.version-floor.v0:studio.phase3.demo")), "0.2.0");
+    releaseEnvelope = signedReleaseAt("0.1.0");
+    const stalePage = await context.newPage();
+    await stalePage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+    await stalePage.locator("#key-id").fill(keyId);
+    await stalePage.locator("#launch").click();
+    await stalePage.waitForFunction(() => document.querySelector("#status").textContent.includes("stale release rejected"));
+    assert.equal(await stalePage.locator("#app").isVisible(), false);
+    assert.equal(backendRequests.length, 2, "a rolled-back signed version must not execute or call the backend");
+    releaseEnvelope = signedReleaseAt("0.2.0");
+
+    // An in-progress artifact transfer can be canceled; the partial bytes never reach a guest worker.
+    const interruptedPage = await context.newPage();
+    await interruptedPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+    await interruptedPage.locator("#key-id").fill(keyId);
+    stallArtifact = true;
+    const previousStalls = stalledArtifactCount;
+    await interruptedPage.locator("#launch").click();
+    await waitUntil(() => stalledArtifactCount > previousStalls);
+    await interruptedPage.locator("#cancel-launch").click();
+    await interruptedPage.waitForFunction(() => document.querySelector("#status").textContent.includes("interrupted"));
+    assert.equal(await interruptedPage.locator("#app").isVisible(), false);
+    assert.equal(backendRequests.length, 2, "an interrupted transfer cannot start app code");
+    stallArtifact = false;
+
+    // Offline at launch fails before execution; no cached artifact is silently used.
+    const offlinePage = await context.newPage();
+    await offlinePage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+    await offlinePage.locator("#key-id").fill(keyId);
+    await context.setOffline(true);
+    await offlinePage.locator("#launch").click();
+    await waitUntil(async () => !(await offlinePage.locator("#status").innerText()).includes("Fetching and verifying"));
+    assert.equal(await offlinePage.locator("#app").isVisible(), false);
+    assert.equal(backendRequests.length, 2, "offline launch cannot use an unrequested or cached app artifact");
+    await context.setOffline(false);
+
     // Developer website/subdomain host: a separate publisher origin embeds the runtime host.
     const sitePage = await context.newPage();
     const embeddedLogs = [];
     sitePage.on("console", (message) => embeddedLogs.push(message.text()));
     await sitePage.goto(`https://publisher.test:${publisherPort}/embed`);
     const appFrame = sitePage.frameLocator("iframe");
+    assert.equal(await appFrame.locator("#launch").isVisible(), true);
+    assert.equal(await appFrame.locator("#launch").evaluate(() => isSecureContext), true,
+      "embedded host must run in a secure HTTPS context with the tested CSP response policy");
     assert.equal(await appFrame.locator("#origin").inputValue(), appOrigin);
     assert.equal(await appFrame.locator("#app-id").inputValue(), "studio.phase3.demo");
     assert.equal(await appFrame.locator("#key-id").inputValue(), keyId);
@@ -320,8 +407,16 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       catch { return false; }
     });
     await waitUntil(() => embeddedLogs.some((line) => line.includes("fixture-session-token")));
-    assert.equal(backendRequests.length, 2, "the embedded launch should make its own selected-app request");
+    assert.equal(backendRequests.length, 3, "the embedded launch should make its own selected-app request");
     assert(embeddedLogs.some((line) => line.includes("fixture-session-token")), "embedded runtime should deliver the HTTPS response to the guest");
+
+    // The host's exact frame-ancestors policy rejects an unrelated HTTPS parent origin.
+    const hostileParent = await context.newPage();
+    const hostileMessages = [];
+    hostileParent.on("console", (message) => hostileMessages.push(message.text()));
+    await hostileParent.goto(`${apiOrigin}/bad-embed`);
+    await waitUntil(() => hostileMessages.some((message) => message.includes("frame-ancestors")));
+    assert(hostileMessages.some((message) => message.includes("frame-ancestors")), "unlisted embedding origins must be blocked by CSP");
 
     // Cold launch has no artifact cache: the publisher is fetched again. A 503 leaves the app stopped.
     failRelease = true;
@@ -332,16 +427,15 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await outagePage.locator("#status").waitFor({ state: "visible" });
     await outagePage.waitForFunction(() => document.querySelector("#status").textContent.includes("503"));
     assert.equal(await outagePage.locator("#app").isVisible(), false);
-    assert.equal(backendRequests.length, 2, "failed release retrieval must not start the guest or call its backend");
+    assert.equal(backendRequests.length, 3, "failed release retrieval must not start the guest or call its backend");
 
-    const firstSuccessfulLaunch = publisherRequests.slice(transferStart);
-    const successfulArtifactFetches = firstSuccessfulLaunch.filter((path) => path.endsWith("app.wasm")).length;
-    assert.equal(successfulArtifactFetches, 2, "each launch transfers the selected artifact; the host creates no persistent cache");
     const measuredTransfers = publisherTransfers.slice(transferByteStart);
-    assert.equal(measuredTransfers.length, 6, "two cold launches must each transfer descriptor, key record, and artifact");
+    const successfulArtifactFetches = measuredTransfers.filter((transfer) => transfer.path.endsWith("app.wasm")).length;
+    assert.equal(successfulArtifactFetches, 3, "the initial, updated, and embedded launches each transfer the selected artifact; no persistent cache is reused");
+    assert.equal(measuredTransfers.length, 9, "three cold launches each transfer descriptor, key record, and artifact");
     const transferredBytes = measuredTransfers.reduce((total, transfer) => total + transfer.size, 0);
     assert(transferredBytes > 0);
-    console.log(`Phase 3 browser record: two cold launches fetched ${transferredBytes} publisher bytes; offline-like 503 failed closed; no artifact cache reused.`);
+    console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; three cold launches fetched ${transferredBytes} publisher bytes; interruption, rollback, offline and 503 all failed closed; no artifact cache reused.`);
     await context.close();
   } finally {
     await browser?.close();

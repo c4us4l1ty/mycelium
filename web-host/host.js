@@ -4,6 +4,8 @@ const MAX_WASM_BYTES = 128 * 1024 * 1024;
 const MAX_UI_BYTES = 32 * 1024;
 const MAX_LOG_BYTES = 8 * 1024;
 const CALL_TIMEOUT_MS = 5000;
+const VERSION_FLOOR_PREFIX = "mycelium.version-floor.v0:";
+let activeLaunchController;
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
 
 export function canonicalJson(value) {
@@ -205,6 +207,58 @@ export function validateRelease(release, publisher, pin) {
     throw new Error("release does not match the independently supplied app/key pin");
   }
   return { appId, artifactPath: path, networkOrigins };
+}
+
+export function compareSemver(left, right) {
+  const parse = (value) => {
+    if (typeof value !== "string") throw new Error("release version must be canonical SemVer for rollback checks");
+    const match = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(value);
+    if (!match) throw new Error("release version must be canonical SemVer for rollback checks");
+    const numbers = match.slice(1, 4).map(Number);
+    if (numbers.some((part) => !Number.isSafeInteger(part))) throw new Error("release version exceeds the rollback checker range");
+    const prerelease = match[4]?.split(".") ?? [];
+    if (prerelease.some((part) => /^0[0-9]+$/.test(part))) throw new Error("release version has a noncanonical numeric prerelease identifier");
+    return { numbers, prerelease };
+  };
+  const a = parse(left);
+  const b = parse(right);
+  for (let index = 0; index < 3; index += 1) if (a.numbers[index] !== b.numbers[index]) return a.numbers[index] < b.numbers[index] ? -1 : 1;
+  if (a.prerelease.length === 0 || b.prerelease.length === 0) {
+    return a.prerelease.length === b.prerelease.length ? 0 : a.prerelease.length === 0 ? 1 : -1;
+  }
+  for (let index = 0; index < Math.max(a.prerelease.length, b.prerelease.length); index += 1) {
+    if (a.prerelease[index] === undefined || b.prerelease[index] === undefined) {
+      return a.prerelease[index] === b.prerelease[index] ? 0 : a.prerelease[index] === undefined ? -1 : 1;
+    }
+    const leftNumeric = /^(0|[1-9][0-9]*)$/.test(a.prerelease[index]);
+    const rightNumeric = /^(0|[1-9][0-9]*)$/.test(b.prerelease[index]);
+    if (leftNumeric && rightNumeric) {
+      const leftNumber = BigInt(a.prerelease[index]);
+      const rightNumber = BigInt(b.prerelease[index]);
+      if (leftNumber !== rightNumber) return leftNumber < rightNumber ? -1 : 1;
+    } else if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
+    else if (a.prerelease[index] !== b.prerelease[index]) return a.prerelease[index] < b.prerelease[index] ? -1 : 1;
+  }
+  return 0;
+}
+
+function checkVersionFloor(release) {
+  const appId = release.payload.app.id;
+  const candidate = release.payload.app.version;
+  compareSemver(candidate, candidate);
+  const key = `${VERSION_FLOOR_PREFIX}${appId}`;
+  let accepted;
+  try { accepted = localStorage.getItem(key); }
+  catch { throw new Error("browser version rollback state is unavailable; release was not started"); }
+  if (accepted && compareSemver(candidate, accepted) < 0) {
+    throw new Error(`stale release rejected: ${candidate} is older than this browser's accepted ${accepted}`);
+  }
+  return { key, candidate };
+}
+
+function saveVersionFloor(floor) {
+  try { localStorage.setItem(floor.key, floor.candidate); }
+  catch { throw new Error("browser could not persist the accepted version floor; release stopped"); }
 }
 
 export function assertSelectedReleaseOrigin(release, selectedOrigin) {
@@ -458,18 +512,23 @@ function requestNetworkConsent(app, origins) {
   });
 }
 
-async function launch(origin, pin) {
+async function launch(origin, pin, signal) {
   if (typeof Worker === "undefined" || !globalThis.crypto?.subtle) throw new Error("this browser lacks required Worker or WebCrypto support");
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 30_000);
+  const timeout = setTimeout(() => activeLaunchController?.abort(), 30_000);
   let verified;
-  try { verified = await verifyAndLoad(origin, pin, controller.signal); }
-  finally { clearTimeout(timeout); }
+  try { verified = await verifyAndLoad(origin, pin, signal); }
+  catch (error) {
+    if (signal.aborted) throw new Error("release transfer interrupted or timed out; guest was not started");
+    throw error;
+  } finally { clearTimeout(timeout); }
+  const versionFloor = checkVersionFloor(verified.release);
+  document.querySelector("#cancel-launch").hidden = true;
   if (verified.networkOrigins.length > 0 &&
       !await requestNetworkConsent(verified.release.payload.app, verified.networkOrigins)) {
     throw new Error("network capability was not granted; app launch cancelled");
   }
   if (sectionHasStartSection(verified.artifact)) throw new Error("ABI v0 modules must not contain an implicit Wasm start section");
+  saveVersionFloor(versionFloor);
   setStatus(`Verified ${verified.release.payload.app.id}@${verified.release.payload.app.version}; loading guest locally…`);
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module", name: "mycelium-guest" });
   window.currentGuestWorker = worker;
@@ -534,6 +593,8 @@ async function launch(origin, pin) {
 }
 
 function initPage() {
+  const cancelButton = document.querySelector("#cancel-launch");
+  cancelButton.addEventListener("click", () => activeLaunchController?.abort());
   const params = new URLSearchParams(location.search);
   for (const [id, param] of [["origin", "origin"], ["app-id", "appId"], ["key-id", "keyId"]]) {
     const value = params.get(param);
@@ -544,17 +605,24 @@ function initPage() {
     window.currentGuestWorker?.terminate();
     window.currentGuestWorker = undefined;
     const button = document.querySelector("#launch");
+    const cancelButton = document.querySelector("#cancel-launch");
     button.disabled = true;
+    cancelButton.hidden = false;
+    activeLaunchController = new AbortController();
     document.querySelector("#app").hidden = true;
     setStatus("Fetching and verifying signed release…");
     try {
       const appId = document.querySelector("#app-id").value.trim();
       const keyId = document.querySelector("#key-id").value.trim();
       if (!/^[a-z0-9][a-z0-9._-]*$/.test(appId) || !validHex(keyId, 64)) throw new Error("trusted app ID or key fingerprint is malformed");
-      await launch(document.querySelector("#origin").value.trim(), { appId, keyId });
+      await launch(document.querySelector("#origin").value.trim(), { appId, keyId }, activeLaunchController.signal);
     } catch (error) {
       setStatus(error.message || "Release could not be verified or launched.", "error");
-    } finally { button.disabled = false; }
+    } finally {
+      button.disabled = false;
+      cancelButton.hidden = true;
+      activeLaunchController = undefined;
+    }
   });
 }
 
