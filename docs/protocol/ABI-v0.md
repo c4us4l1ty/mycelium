@@ -11,7 +11,7 @@ This ABI connects a compiler-produced WebAssembly core module to a Mycelium host
 - Optional exports: the event-delivery group `mycelium_event(ptr: i32, len: i32)`, `mycelium_alloc(len: i32) -> i32`, and `mycelium_dealloc(ptr: i32, len: i32)` (all three or none), plus `mycelium_stop()`.
 - Guest pointers are 32-bit byte offsets into the exported linear memory. The host validates every range, length, and multiplication before reading or writing.
 - The module may import only named Mycelium host functions for this ABI version. Ambient filesystem, sockets, clocks, environment variables, and arbitrary system calls are not supplied by this initial interface.
-- ABI v0 has no implicit Wasm start section. Startup happens only when the host calls `mycelium_start`; additional exports beyond the names listed below are rejected by the initial tooling profile.
+- ABI v0 has no implicit Wasm start section. Startup happens only when the host calls `mycelium_start`; additional function exports are rejected. For Rust toolchain compatibility, the initial native host also permits only the compiler metadata globals `__data_end` and `__heap_base` (global exports, never callable imports); no other extra exports are accepted.
 
 ## Guest exports
 

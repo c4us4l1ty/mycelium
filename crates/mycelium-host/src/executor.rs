@@ -156,6 +156,13 @@ fn check_exports(module: &Module) -> Result<bool, ExecutionError> {
                     return Err(ExecutionError::ExportSignatureMismatch { name: EXPORT_STOP });
                 }
             }
+            "__data_end" | "__heap_base" => {
+                if !matches!(export.ty(), ExternType::Global(_)) {
+                    return Err(ExecutionError::ExportSignatureMismatch {
+                        name: "Rust toolchain metadata global",
+                    });
+                }
+            }
             other => {
                 return Err(ExecutionError::UnknownExport { name: other.into() });
             }
