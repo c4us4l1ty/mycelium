@@ -7,10 +7,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, extname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { chromium, firefox, webkit } from "playwright";
 import { canonicalJson } from "./host.js";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
+const browserEngines = { chromium, firefox, webkit };
+const browserEngineName = process.env.MYCELIUM_BROWSER ?? "chromium";
+const browserEngine = browserEngines[browserEngineName];
+if (!browserEngine) throw new Error(`unsupported MYCELIUM_BROWSER engine: ${browserEngineName}`);
+const playwrightVersion = JSON.parse(readFileSync(new URL("./node_modules/playwright/package.json", import.meta.url), "utf8")).version;
 const u32 = (number) => {
   const bytes = [];
   let value = number >>> 0;
@@ -35,7 +40,7 @@ const wasmName = (name) => {
   return [...u32(bytes.length), ...bytes];
 };
 
-function networkGuest(apiOrigin) {
+function networkGuest(apiOrigin, startupStatus = 0) {
   const request = JSON.stringify({
     abi: "mycelium.network-request.v0",
     type: "request",
@@ -75,7 +80,8 @@ function networkGuest(apiOrigin) {
   ];
   const bodies = [
     [0, 0x41, ...s32(64), 0x41, ...s32(uiBytes.length), 0x10, 2,
-      0x41, ...s32(requestPointer), 0x41, ...s32(requestBytes.length), 0x10, 0, 0x0b],
+      0x41, ...s32(requestPointer), 0x41, ...s32(requestBytes.length), 0x10, 0,
+      0x1a, 0x41, ...s32(startupStatus), 0x0b],
     [0, 0x20, 0, 0x20, 1, 0x10, 1, 0x0b],
     [0, 0x41, ...s32(256), 0x0b],
     [0, 0x0b],
@@ -161,6 +167,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
   let publishedDirectory;
   let artifact;
   let failRelease = false;
+  let redirectEgress = false;
   let stallArtifact = false;
   let stalledArtifactCount = 0;
   let interruptedArtifactBytes = 0;
@@ -178,6 +185,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     send(response, 200, readFileSync(file), {
       "Content-Type": `${type}; charset=utf-8`,
       "Content-Security-Policy": hostCsp,
+      "Origin-Agent-Cluster": "?1",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
     });
@@ -242,6 +250,13 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     for await (const chunk of request) chunks.push(chunk);
     const body = Buffer.concat(chunks).toString("utf8");
     backendRequests.push({ method: request.method, url: request.url, headers: request.headers, body });
+    if (redirectEgress) {
+      send(response, 302, "redirect fixture", {
+        ...cors,
+        Location: `https://publisher.test:${publisherPort}/redirect-sink`,
+      });
+      return;
+    }
     send(response, 200, JSON.stringify({ authenticated: true, token: "fixture-session-token" }), {
       ...cors,
       "Content-Type": "application/json",
@@ -319,17 +334,28 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     releaseEnvelope = signedReleaseAt(version);
     writeFileSync(join(publishedDirectory, "release.json"), JSON.stringify(releaseEnvelope));
   };
+  const publishNextArtifact = (nextArtifact) => {
+    artifact = Buffer.from(nextArtifact);
+    payload.artifact.size = artifact.byteLength;
+    payload.artifact.sha256 = createHash("sha256").update(artifact).digest("hex");
+    writeFileSync(join(publishedDirectory, "app.wasm"), artifact);
+  };
 
   let browser;
   try {
-    browser = await chromium.launch({
+    browser = await browserEngine.launch({
       headless: true,
-      ...(process.env.MYCELIUM_CHROMIUM_PATH ? { executablePath: process.env.MYCELIUM_CHROMIUM_PATH } : {}),
-      args: [
-        ...(process.env.MYCELIUM_CHROMIUM_PATH ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
-        "--host-resolver-rules=MAP runtime.test 127.0.0.1,MAP publisher.test 127.0.0.1,MAP api.test 127.0.0.1",
-      ],
+      ...(browserEngineName === "chromium" && process.env.MYCELIUM_CHROMIUM_PATH
+        ? { executablePath: process.env.MYCELIUM_CHROMIUM_PATH }
+        : {}),
+      ...(browserEngineName === "chromium" ? {
+        args: [
+          ...(process.env.MYCELIUM_CHROMIUM_PATH ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
+          "--host-resolver-rules=MAP runtime.test 127.0.0.1,MAP publisher.test 127.0.0.1,MAP api.test 127.0.0.1",
+        ],
+      } : {}),
     });
+    console.log(`Browser matrix record: engine=${browserEngineName} version=${browser.version()} playwright=${playwrightVersion} node=${process.version}`);
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     await context.addCookies([{ name: "ambient", value: "must-not-leak", domain: "api.test", path: "/", secure: true, sameSite: "None" }]);
     const page = await context.newPage();
@@ -338,6 +364,8 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
 
     // Mycelium launcher: the shortcut stores only an origin link; the app is fetched at launch.
     await page.goto(`${hostOrigin}/launcher.html`);
+    assert.equal(await page.evaluate(() => self.originAgentCluster), true,
+      `${browserEngineName} runtime host must apply the origin-keyed agent cluster response header`);
     await page.locator("#shortcut-name").fill("Phase 3 fixture");
     await page.locator("#shortcut-app-id").fill("studio.phase3.demo");
     await page.locator("#shortcut-origin").fill(appOrigin);
@@ -349,8 +377,17 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     const denialTransferStart = publisherTransfers.length;
     await page.locator("#launch").click();
     await page.locator("#network-consent").waitFor({ state: "visible" });
-    await page.locator("#network-consent").getByRole("button", { name: "Cancel launch" }).click();
+    const consentDialog = page.getByRole("dialog", { name: "Network access request" });
+    assert.equal(await consentDialog.count(), 1, "network consent must have an accessible dialog name");
+    assert.match(await page.locator("#network-consent-description").innerText(), /Phase 3 Test Fixture.*requests HTTPS access/);
+    assert.deepEqual(await page.locator("#network-consent-origins li").allInnerTexts(), [apiOrigin],
+      "consent must expose the exact signed origin in text");
+    await page.keyboard.press("Escape");
     await waitUntil(async () => (await page.locator("#status").innerText()).includes("not granted"));
+    assert.equal(await page.locator("#network-consent").evaluate((dialog) => dialog.open), false,
+      "Escape must dismiss the modal capability prompt");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "launch",
+      "keyboard dismissal should restore focus to the launch control");
     assert.match(await page.locator("#status").innerText(), /not granted/);
     assert.equal(backendRequests.length, 0, "denied capability must make no backend request");
     assert.deepEqual(publisherTransfers.slice(denialTransferStart).map((transfer) => transfer.path).sort(),
@@ -392,6 +429,27 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await page.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.2.0"));
     await waitUntil(() => backendRequests.length === 2);
     assert.equal(await page.evaluate(() => localStorage.getItem("mycelium.version-floor.v0:studio.phase3.demo")), "0.2.0");
+
+    // A correctly signed newer release whose guest startup fails must not advance rollback state or perform queued egress.
+    const stableArtifact = artifact;
+    const stableVersion = "0.2.0";
+    publishNextArtifact(networkGuest(apiOrigin, 1));
+    publishNextRelease("0.3.0");
+    const failedStartPage = await context.newPage();
+    await failedStartPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+    await failedStartPage.locator("#key-id").fill(keyId);
+    await failedStartPage.locator("#launch").click();
+    await failedStartPage.locator("#network-consent").waitFor({ state: "visible" });
+    await failedStartPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
+    await failedStartPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Guest startup failed with status 1"));
+    assert.equal(await failedStartPage.locator("#app").isVisible(), false,
+      "guest UI from a failed startup must remain buffered and undisplayed");
+    assert.equal(await failedStartPage.evaluate(() => localStorage.getItem("mycelium.version-floor.v0:studio.phase3.demo")), stableVersion,
+      "a failed startup must not advance the browser rollback floor");
+    assert.equal(backendRequests.length, 2, "network requests queued during failed startup must never leave the worker");
+    publishNextArtifact(stableArtifact);
+    publishNextRelease(stableVersion);
+
     publishNextRelease("0.1.0");
     const staleTransferStart = publisherTransfers.length;
     const stalePage = await context.newPage();
@@ -475,6 +533,11 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     assert.equal(await appFrame.locator("#launch").isVisible(), true);
     assert.equal(await appFrame.locator("#launch").evaluate(() => isSecureContext), true,
       "embedded host must run in a secure HTTPS context with the tested CSP response policy");
+    assert.equal(await appFrame.locator("#launch").evaluate(() => self.originAgentCluster), true,
+      `${browserEngineName} embedded runtime must retain its origin-keyed agent cluster`);
+    assert.equal(await appFrame.locator("#launch").evaluate(() => {
+      try { void parent.document; return false; } catch (error) { return error.name === "SecurityError"; }
+    }), true, "cross-origin publisher page must not read the runtime document");
     assert.equal(await appFrame.locator("#origin").inputValue(), appOrigin);
     assert.equal(await appFrame.locator("#app-id").inputValue(), "studio.phase3.demo");
     assert.equal(await appFrame.locator("#key-id").inputValue(), keyId);
@@ -500,7 +563,26 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await waitUntil(() => hostileMessages.some((message) => message.includes("frame-ancestors")));
     assert(hostileMessages.some((message) => message.includes("frame-ancestors")), "unlisted embedding origins must be blocked by CSP");
 
+    // A real HTTPS 302 toward a different origin must fail at Fetch redirect:error, without reaching the target.
+    redirectEgress = true;
+    const redirectRequestStart = backendRequests.length;
+    const redirectPage = await context.newPage();
+    await redirectPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+    await redirectPage.locator("#key-id").fill(keyId);
+    await redirectPage.locator("#launch").click();
+    await redirectPage.locator("#network-consent").waitFor({ state: "visible" });
+    await redirectPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
+    await redirectPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo"));
+    await waitUntil(() => backendRequests.length > redirectRequestStart);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert(backendRequests.slice(redirectRequestStart).some((request) => request.url === "/login"),
+      "the browser must attempt the signed API origin before its redirect is rejected");
+    assert.equal(publisherRequests.includes("/redirect-sink"), false,
+      "redirect target must not receive a follow-up request from the guest network capability");
+    redirectEgress = false;
+
     // Cold launch has no artifact cache: the publisher is fetched again. A 503 leaves the app stopped.
+    const backendRequestsBeforeOutage = backendRequests.length;
     failRelease = true;
     const outagePage = await context.newPage();
     await outagePage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
@@ -509,16 +591,107 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await outagePage.locator("#status").waitFor({ state: "visible" });
     await outagePage.waitForFunction(() => document.querySelector("#status").textContent.includes("503"));
     assert.equal(await outagePage.locator("#app").isVisible(), false);
-    assert.equal(backendRequests.length, 3, "failed release retrieval must not start the guest or call its backend");
+    assert.equal(backendRequests.length, backendRequestsBeforeOutage,
+      "failed release retrieval must not start the guest or call its backend");
 
     const measuredTransfers = publisherTransfers.slice(transferByteStart);
     const artifactTransfers = measuredTransfers.filter((transfer) => transfer.path.endsWith("app.wasm")).length;
-    assert.equal(artifactTransfers, 4, "three launches transfer the selected artifact; one tampered artifact is transferred but rejected before execution");
-    assert.equal(measuredTransfers.length, 18,
-      "three launches transfer descriptor, key, and artifact; canceled-consent, stale, and interrupted attempts stop after metadata; the tampered attempt transfers one artifact");
+    assert.equal(artifactTransfers, 6,
+      "four successful worker starts plus failed-startup and tampered fixtures transfer artifacts; only four workers start");
+    assert.equal(measuredTransfers.length, 24,
+      "four successful launches, failed-startup and tampered attempts transfer artifacts; canceled-consent, stale, and interrupted attempts stop after metadata");
     const completedResponseBytes = measuredTransfers.reduce((total, transfer) => total + transfer.size, 0);
     assert(completedResponseBytes > 0);
-    console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; 3 artifacts launched, 1 tampered artifact rejected; ${completedResponseBytes} complete publisher-response bytes counted (stale/interrupted metadata included, partial bytes excluded); canceled after ${interruptedArtifactBytes}/${artifact.byteLength} artifact bytes; rollback, offline, and 503 failed closed; no artifact cache reused.`);
+    console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; 4 guests started (3 backend responses succeeded, redirect blocked), failed-startup egress/UI suppressed, tampered artifact rejected; ${completedResponseBytes} complete publisher-response bytes counted (stale/interrupted metadata included, partial bytes excluded); canceled after ${interruptedArtifactBytes}/${artifact.byteLength} artifact bytes; rollback, offline, and 503 failed closed; no artifact cache reused.`);
+
+    if (process.env.MYCELIUM_CPP_FIXTURE_WASM) {
+      const backendRequestsBeforeCppFixture = backendRequests.length;
+      failRelease = false;
+      const cppArtifact = readFileSync(process.env.MYCELIUM_CPP_FIXTURE_WASM);
+      publishNextArtifact(cppArtifact);
+      publishNextRelease("0.3.0");
+      const cppPage = await context.newPage();
+      await cppPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+      await cppPage.locator("#key-id").fill(keyId);
+      await cppPage.locator("#launch").click();
+      await cppPage.locator("#network-consent").waitFor({ state: "visible" });
+      await cppPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
+      await cppPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.3.0"));
+      await cppPage.locator("#app-frame").waitFor({ state: "visible" });
+      const canvasPixel = (x, y) => cppPage.locator("#app-frame").evaluate((canvas, point) =>
+        Array.from(canvas.getContext("2d").getImageData(point.x, point.y, 1, 1).data), { x, y });
+      assert.deepEqual(await canvasPixel(3, 4), [24, 128, 220, 255], "C++ game must render its initial player position in the selected browser engine");
+      await cppPage.locator("#app-ui").getByRole("button", { name: "Move right" }).click();
+      await cppPage.waitForFunction(() => {
+        const canvas = document.querySelector("#app-frame");
+        return canvas && !canvas.hidden &&
+          Array.from(canvas.getContext("2d").getImageData(4, 4, 1, 1).data).join(",") === "24,128,220,255";
+      });
+      assert.deepEqual(await canvasPixel(3, 4), [0, 0, 0, 255], "C++ game event must clear the previous player position");
+      assert.equal(backendRequests.length, backendRequestsBeforeCppFixture,
+        "the framebuffer fixture has no network import or backend traffic");
+      console.log("Phase 2 C++ browser record: signed C++ framebuffer guest started in the selected browser engine and moved its pixel through a host button event.");
+    }
+
+    if (process.env.MYCELIUM_C_FIXTURE_WASM) {
+      const backendRequestsBeforeCFixture = backendRequests.length;
+      const cArtifact = readFileSync(process.env.MYCELIUM_C_FIXTURE_WASM);
+      publishNextArtifact(cArtifact);
+      publishNextRelease("0.4.0");
+      const cPage = await context.newPage();
+      await cPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+      await cPage.locator("#key-id").fill(keyId);
+      await cPage.locator("#launch").click();
+      await cPage.locator("#network-consent").waitFor({ state: "visible" });
+      await cPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
+      await cPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.4.0"));
+      await cPage.locator("#app-frame").waitFor({ state: "visible" });
+      const canvasPixel = (x, y) => cPage.locator("#app-frame").evaluate((canvas, point) =>
+        Array.from(canvas.getContext("2d").getImageData(point.x, point.y, 1, 1).data), { x, y });
+      assert.deepEqual(await canvasPixel(3, 4), [24, 128, 220, 255], "C game must render its initial pixel in the selected browser engine");
+      await cPage.locator("#app-ui").getByRole("button", { name: "Move right" }).click();
+      await cPage.waitForFunction(() => {
+        const canvas = document.querySelector("#app-frame");
+        return canvas && !canvas.hidden &&
+          Array.from(canvas.getContext("2d").getImageData(4, 4, 1, 1).data).join(",") === "24,128,220,255";
+      });
+      assert.deepEqual(await canvasPixel(3, 4), [0, 0, 0, 255], "C event must clear the previous pixel");
+      assert.equal(backendRequests.length, backendRequestsBeforeCFixture,
+        "the C framebuffer fixture has no network import or backend traffic");
+      console.log("Phase 2 C browser record: signed C framebuffer guest started in the selected browser engine and moved its pixel through a host button event.");
+    }
+
+    if (process.env.MYCELIUM_RUST_FIXTURE_WASM) {
+      const backendRequestsBeforeRustFixture = backendRequests.length;
+      const rustArtifact = readFileSync(process.env.MYCELIUM_RUST_FIXTURE_WASM);
+      publishNextArtifact(rustArtifact);
+      publishNextRelease("0.5.0");
+      const rustPage = await context.newPage();
+      const rustLogs = [];
+      rustPage.on("console", (message) => rustLogs.push(message.text()));
+      await rustPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+      await rustPage.locator("#key-id").fill(keyId);
+      await rustPage.locator("#launch").click();
+      await rustPage.locator("#network-consent").waitFor({ state: "visible" });
+      await rustPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
+      await rustPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.5.0"));
+      await rustPage.waitForFunction(() => document.querySelector("#app-title").textContent === "Rust SDK framebuffer fixture");
+      await rustPage.locator("#app-frame").waitFor({ state: "visible" });
+      const canvasPixel = (x, y) => rustPage.locator("#app-frame").evaluate((canvas, point) =>
+        Array.from(canvas.getContext("2d").getImageData(point.x, point.y, 1, 1).data), { x, y });
+      assert.deepEqual(await canvasPixel(3, 4), [24, 128, 220, 255], "Rust game must render its initial pixel in the selected browser engine");
+      await rustPage.locator("#app-ui").getByRole("button", { name: "Move right" }).click();
+      await rustPage.waitForFunction(() => {
+        const canvas = document.querySelector("#app-frame");
+        return canvas && !canvas.hidden &&
+          Array.from(canvas.getContext("2d").getImageData(4, 4, 1, 1).data).join(",") === "24,128,220,255";
+      });
+      assert.deepEqual(await canvasPixel(3, 4), [0, 0, 0, 255], "Rust event must clear the previous pixel");
+      assert(rustLogs.some((line) => line.includes("Rust guest fixture started")), "Rust SDK fixture must run in the selected browser engine Wasm runtime");
+      assert.equal(backendRequests.length, backendRequestsBeforeRustFixture,
+        "the Rust ABI fixture has no network import or backend traffic");
+      console.log("Phase 2 Rust browser record: signed Rust framebuffer guest started in the selected browser engine and moved its pixel through a host button event.");
+    }
     await context.close();
   } finally {
     await browser?.close();

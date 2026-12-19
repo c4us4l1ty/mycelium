@@ -1,0 +1,28 @@
+{
+  "payload": {
+    "format": "mycelium.release.v0",
+    "app": {
+      "id": "test.shared-vector",
+      "name": "Cross-language Vector",
+      "version": "1.2.3"
+    },
+    "abi": "mycelium.host.v0",
+    "target": "wasm32-unknown-unknown",
+    "artifact": {
+      "path": "app.wasm",
+      "media_type": "application/wasm",
+      "size": 8,
+      "sha256": "93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476"
+    },
+    "capabilities": [],
+    "origins": [
+      "https://publisher.example/apps/shared-vector/"
+    ]
+  },
+  "release_hash": "9a0d62b37ba3a0447847a74fbc628f7ecb26e52cf1e0234d58d784538f66f330",
+  "signature": {
+    "algorithm": "Ed25519",
+    "key_id": "3097e2dee2cb4a34b53840cdb705aed71067c36f68db0e0f559c3f3fa043315f",
+    "value": "40e1f6eba0f40266d62d654f3ebbd9b42018222c3ca2dab4fb5901ddc85520f2bf9b0d1a04ee0317d285159c3742868e74ca3b5cfc7ed45818dc56ffc3653e0c"
+  }
+}

@@ -1,4 +1,4 @@
-//! Persistent publisher trust state backed by the operating system credential store.
+//! Persistent publisher trust state and native launcher catalog backed by the operating system credential store.
 //!
 //! The default backend uses macOS Keychain, Windows Credential Manager, or the
 //! freedesktop Secret Service through the maintained `keyring` crate. The store
@@ -8,6 +8,12 @@
 //! or restoration can still tamper with or roll back state. Callers must also
 //! serialize state advances; the underlying credential APIs do not provide a
 //! portable compare-and-swap operation.
+
+mod catalog;
+pub use catalog::{
+    CatalogError, NativeCatalog, NativeCatalogBackend, NativeCatalogEntry, OsNativeCatalog,
+    NATIVE_CATALOG_FORMAT,
+};
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use keyring::Entry;

@@ -899,6 +899,23 @@ mod tests {
     }
 
     #[test]
+    fn pdf_is_not_a_release_target_or_artifact_type() {
+        let mut pdf_target = payload();
+        pdf_target.target = "application/pdf".into();
+        assert!(matches!(
+            pdf_target.validate(),
+            Err(ReleaseError::Invalid(message)) if message == "unsupported initial Wasm target"
+        ));
+
+        let mut pdf_artifact = payload();
+        pdf_artifact.artifact.media_type = "application/pdf".into();
+        assert!(matches!(
+            pdf_artifact.validate(),
+            Err(ReleaseError::Invalid(message)) if message == "initial release target must be application/wasm"
+        ));
+    }
+
+    #[test]
     fn rejects_parent_paths_and_non_https_capabilities() {
         let mut invalid = payload();
         invalid.artifact.path = "../outside.wasm".into();

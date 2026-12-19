@@ -2,6 +2,8 @@ const MAX_LOG_BYTES = 8192;
 const MAX_UI_BYTES = 32768;
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const MAX_DIMENSION = 4096;
+const MAX_WASM_TABLES = 4;
+const MAX_WASM_TABLE_ELEMENTS = 4096;
 const MAX_NETWORK_REQUEST_BYTES = 64 * 1024;
 const MAX_NETWORK_RESPONSE_BYTES = 2 * 1024;
 const MAX_NETWORK_PENDING = 4;
@@ -14,6 +16,10 @@ let eventExports = false;
 let networkOrigins = new Set();
 let networkRequests = [];
 let pendingNetworkRequests = new Set();
+let guestReady = false;
+let guestActivated = false;
+let startupMessages = [];
+let startupNetworkRequests = [];
 let outputCount = 0;
 let outputBytes = 0;
 
@@ -26,6 +32,22 @@ function accountOutput(size) {
   outputCount += 1;
   outputBytes += size;
   if (outputCount > 64 || outputBytes > 64 * 1024) throw new Error("guest exceeded per-call host output budget");
+}
+
+function sendGuestMessage(message, transfer = []) {
+  if (guestActivated) postMessage(message, transfer);
+  else startupMessages.push({ message, transfer });
+}
+
+function activateGuest() {
+  if (!guestReady) throw new Error("guest cannot be activated before successful startup");
+  if (guestActivated) throw new Error("guest is already active");
+  guestActivated = true;
+  for (const { message, transfer } of startupMessages) postMessage(message, transfer);
+  startupMessages = [];
+  const requests = startupNetworkRequests;
+  startupNetworkRequests = [];
+  for (const request of requests) void performNetworkRequest(request);
 }
 
 function guestRange(pointer, length, maximum) {
@@ -108,10 +130,20 @@ function checkModuleShape(bytes, networkGranted) {
   const importedFunctions = [];
   const definedFunctions = [];
   const exports = new Map();
+  const standardSections = new Set();
+  const sectionRanks = new Map([[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6], [7, 7], [8, 8], [9, 9], [12, 10], [10, 11], [11, 12]]);
+  let lastSectionRank = 0;
   let memoryLimits = null;
   let offset = 8;
   while (offset < wasm.length) {
     const id = wasm[offset++];
+    if (id !== 0) {
+      const rank = sectionRanks.get(id);
+      if (rank === undefined) throw new Error(`unsupported Wasm section: ${id}`);
+      if (standardSections.has(id) || rank <= lastSectionRank) throw new Error("Wasm standard sections are duplicated or out of order");
+      standardSections.add(id);
+      lastSectionRank = rank;
+    }
     const lengthReader = new WasmReader(wasm.subarray(offset));
     const sectionLength = lengthReader.readU32();
     offset += lengthReader.offset;
@@ -148,6 +180,19 @@ function checkModuleShape(bytes, networkGranted) {
         if (typeIndex >= types.length) throw new Error("Wasm function references an unknown type");
         definedFunctions.push(types[typeIndex]);
       }
+    } else if (id === 4) {
+      const count = section.readCount(MAX_WASM_TABLES, "Wasm tables");
+      for (let i = 0; i < count; i += 1) {
+        const elementType = section.readByte();
+        if (elementType !== 0x70 && elementType !== 0x6f) throw new Error("unsupported Wasm table element type");
+        const flags = section.readU32();
+        if (flags !== 1) throw new Error("browser host requires each Wasm table to declare a non-shared 32-bit maximum");
+        const minimum = section.readU32();
+        const maximum = section.readU32();
+        if (minimum > maximum || maximum > MAX_WASM_TABLE_ELEMENTS) {
+          throw new Error(`Wasm tables must be limited to at most ${MAX_WASM_TABLE_ELEMENTS} elements`);
+        }
+      }
     } else if (id === 5) {
       const count = section.readCount(1, "Wasm memories");
       if (count !== 1) throw new Error("browser host requires exactly one defined Wasm memory");
@@ -167,7 +212,7 @@ function checkModuleShape(bytes, networkGranted) {
         exports.set(name, { kind, index });
       }
     }
-    if (section.remaining !== 0 && [1, 2, 3, 5, 7].includes(id)) throw new Error("Wasm section contains unparsed data");
+    if (section.remaining !== 0 && [1, 2, 3, 4, 5, 7].includes(id)) throw new Error("Wasm section contains unparsed data");
   }
 
   if (!memoryLimits) throw new Error("browser host requires a defined, bounded Wasm memory");
@@ -203,8 +248,13 @@ function checkModuleShape(bytes, networkGranted) {
 }
 
 function isLocalOrIpHost(hostname) {
-  return hostname.startsWith("[") || /^\d+(?:\.\d+){3}$/.test(hostname) || hostname === "localhost" ||
-    hostname.endsWith(".localhost") || hostname.endsWith(".local") || hostname.endsWith(".internal");
+  // URL canonicalization folds alternate IPv4 spellings (127.1, integer, hex,
+  // octal) into dotted decimal. Block all IP literals, not only private ranges;
+  // this is defense in depth and does not constrain DNS resolution/rebinding.
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  return host.startsWith("[") || /^\d+(?:\.\d+){3}$/.test(host) ||
+    host === "localhost" || host.endsWith(".localhost") ||
+    [".local", ".internal", ".lan", ".home", ".home.arpa", ".corp", ".intranet"].some((suffix) => host.endsWith(suffix));
 }
 
 function rejectDuplicateRequestKeys(text) {
@@ -384,13 +434,13 @@ function importsForGuest() {
         const bytes = guestRange(pointer, length, MAX_LOG_BYTES);
         const text = decoder.decode(bytes);
         accountOutput(bytes.byteLength);
-        postMessage({ type: "log", text });
+        sendGuestMessage({ type: "log", text });
       },
       ui_submit(pointer, length) {
         const bytes = guestRange(pointer, length, MAX_UI_BYTES);
         const json = decoder.decode(bytes);
         accountOutput(bytes.byteLength);
-        postMessage({ type: "ui", json });
+        sendGuestMessage({ type: "ui", json });
       },
       frame_submit(pointer, width, height, stride) {
         if (![pointer, width, height, stride].every(Number.isInteger)) throw new Error("guest frame arguments must be integers");
@@ -403,11 +453,12 @@ function importsForGuest() {
         }
         const bytes = guestRange(pointer, rowStride * h, MAX_FRAME_BYTES).slice();
         accountOutput(bytes.byteLength);
-        postMessage({ type: "frame", width: w, height: h, stride: rowStride, rgba: bytes.buffer }, [bytes.buffer]);
+        sendGuestMessage({ type: "frame", width: w, height: h, stride: rowStride, rgba: bytes.buffer }, [bytes.buffer]);
       },
       network_request(pointer, length) {
         const request = parseNetworkRequest(pointer, length);
-        void performNetworkRequest(request);
+        if (guestActivated) void performNetworkRequest(request);
+        else startupNetworkRequests.push(request);
         return 0;
       },
     },
@@ -419,19 +470,29 @@ async function initialize(bytes, grantedOrigins) {
   networkOrigins = new Set();
   networkRequests = [];
   pendingNetworkRequests = new Set();
+  guestReady = false;
+  guestActivated = false;
+  startupMessages = [];
+  startupNetworkRequests = [];
   if (!Array.isArray(grantedOrigins) || grantedOrigins.length > 64 ||
       grantedOrigins.some((origin) => typeof origin !== "string" || new URL(origin).origin !== origin || new URL(origin).protocol !== "https:")) {
     throw new Error("host supplied an invalid network capability grant");
   }
   networkOrigins = new Set(grantedOrigins);
-  const module = await WebAssembly.compile(bytes);
   const shape = checkModuleShape(new Uint8Array(bytes), networkOrigins.size > 0);
+  const module = await WebAssembly.compile(bytes);
   eventExports = shape.eventExports;
   instance = await WebAssembly.instantiate(module, importsForGuest());
   memory = instance.exports.memory;
   if (!(memory instanceof WebAssembly.Memory)) throw new Error("guest memory export is invalid");
   const status = instance.exports.mycelium_start();
   if (!Number.isInteger(status)) throw new Error("mycelium_start returned a non-integer status");
+  if (status === 0) guestReady = true;
+  else {
+    startupMessages = [];
+    startupNetworkRequests = [];
+    pendingNetworkRequests.clear();
+  }
   postMessage({ type: "started", status, events: eventExports });
 }
 
@@ -458,8 +519,11 @@ function dispatchEvent(event) {
 self.onmessage = async (event) => {
   try {
     if (event.data?.type === "init") await initialize(event.data.bytes, event.data.networkOrigins ?? []);
-    else if (event.data?.type === "event") dispatchEvent(event.data.event);
-    else throw new Error("unknown browser-host worker message");
+    else if (event.data?.type === "activate") activateGuest();
+    else if (event.data?.type === "event") {
+      if (!guestActivated) throw new Error("guest is not active");
+      dispatchEvent(event.data.event);
+    } else throw new Error("unknown browser-host worker message");
   } catch (error) {
     postMessage({ type: "error", message: error?.message || "guest execution failed" });
   }

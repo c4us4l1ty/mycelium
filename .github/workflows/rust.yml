@@ -20,17 +20,27 @@ jobs:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - name: Record native toolchain reference versions
+        run: |
+          {
+            echo '### Native toolchain reference'
+            echo '```text'
+            rustc --version --verbose
+            clang --version | head -n 1
+            clang++ --version | head -n 1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - run: cargo fmt --all -- --check
       - run: cargo rustc -p mycelium-rust-guest-fixture --target wasm32-unknown-unknown -- -C link-arg=--max-memory=67108864
       - name: Build C and C++ WebAssembly guest fixtures
         run: |
           mkdir -p target/wasm-fixtures
           clang --target=wasm32-unknown-unknown -std=c11 -nostdlib \
-            -Wl,--no-entry -Wl,--export-memory -Wl,--allow-undefined \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
             -Isdk/c/include tests/fixtures/c-guest/guest.c \
             -o target/wasm-fixtures/mycelium_c_guest.wasm
           clang++ --target=wasm32-unknown-unknown -std=c++17 -nostdlib -fno-exceptions -fno-rtti \
-            -Wl,--no-entry -Wl,--export-memory -Wl,--allow-undefined \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
             -Isdk/c/include tests/fixtures/cpp-guest/guest.cpp \
             -o target/wasm-fixtures/mycelium_cpp_guest.wasm
       - name: Test workspace with compiled Rust, C, and C++ guest fixtures
@@ -41,7 +51,7 @@ jobs:
           c_fixture="$(realpath target/wasm-fixtures/mycelium_c_guest.wasm)"
           cpp_fixture="$(realpath target/wasm-fixtures/mycelium_cpp_guest.wasm)"
           MYCELIUM_RUST_FIXTURE_WASM="$rust_fixture" MYCELIUM_C_FIXTURE_WASM="$c_fixture" MYCELIUM_CPP_FIXTURE_WASM="$cpp_fixture" cargo test --workspace
-          MYCELIUM_RUST_FIXTURE_WASM="$rust_fixture" npm test --prefix web-host
+          MYCELIUM_RUST_FIXTURE_WASM="$rust_fixture" MYCELIUM_CPP_FIXTURE_WASM="$cpp_fixture" npm test --prefix web-host
       - run: cargo build -p mycelium-sdk --target wasm32-unknown-unknown
       - run: cargo clippy --workspace --all-targets
       - name: Check C and C++ guest header helpers
@@ -70,37 +80,67 @@ jobs:
       - run: npm test --prefix web-host
 
   browser-e2e:
-    name: Real Chromium launch and HTTPS capability E2E
+    name: Real ${{ matrix.browser }} launch and HTTPS capability E2E
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
     steps:
       - uses: actions/checkout@v4
+      - name: Map test origins for non-Chromium engines
+        run: sudo sh -c 'echo "127.0.0.1 runtime.test publisher.test api.test" >> /etc/hosts'
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p mycelium-cli
+      - name: Build Rust guest fixture for the browser host
+        run: |
+          cargo rustc -p mycelium-rust-guest-fixture --target wasm32-unknown-unknown -- -C link-arg=--max-memory=67108864
+          rust_fixture="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"
+          test -n "$rust_fixture"
+          echo "MYCELIUM_RUST_FIXTURE_WASM=$(realpath "$rust_fixture")" >> "$GITHUB_ENV"
+      - name: Build C and C++ framebuffer fixtures for the browser host
+        run: |
+          mkdir -p target/wasm-fixtures
+          clang --target=wasm32-unknown-unknown -std=c11 -nostdlib \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
+            -Isdk/c/include tests/fixtures/c-guest/guest.c \
+            -o target/wasm-fixtures/mycelium_c_guest.wasm
+          clang++ --target=wasm32-unknown-unknown -std=c++17 -nostdlib -fno-exceptions -fno-rtti \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
+            -Isdk/c/include tests/fixtures/cpp-guest/guest.cpp \
+            -o target/wasm-fixtures/mycelium_cpp_guest.wasm
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - run: npm ci
         working-directory: web-host
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
         working-directory: web-host
       - name: Run real-browser Phase 3 test
         working-directory: web-host
         env:
           MYCELIUM_BIN_PATH: ${{ github.workspace }}/target/debug/mycelium
+          MYCELIUM_BROWSER: ${{ matrix.browser }}
+          MYCELIUM_C_FIXTURE_WASM: ${{ github.workspace }}/target/wasm-fixtures/mycelium_c_guest.wasm
+          MYCELIUM_CPP_FIXTURE_WASM: ${{ github.workspace }}/target/wasm-fixtures/mycelium_cpp_guest.wasm
         run: |
           set +e
           npm run test:e2e > /tmp/mycelium-browser-e2e.log 2>&1
           result=$?
           cat /tmp/mycelium-browser-e2e.log
+          if [ "$result" -eq 0 ]; then outcome=PASS; else outcome=FAIL; fi
+          records="$(grep -E '^# (Browser matrix record:|Phase [23] .*browser record:)' /tmp/mycelium-browser-e2e.log || true)"
+          {
+            printf '### %s browser E2E: %s\n\n' "$MYCELIUM_BROWSER" "$outcome"
+            printf '%s\n' "$records"
+          } >> "$GITHUB_STEP_SUMMARY"
           if [ "$result" -ne 0 ]; then
             details="$(tail -n 45 /tmp/mycelium-browser-e2e.log | tr '\n' ' ' | cut -c1-5000)"
             echo "::error title=Browser E2E failure details::$details"
             exit "$result"
-          fi
-          record="$(grep '^# Phase 3 browser record:' /tmp/mycelium-browser-e2e.log | tail -n 1 || true)"
-          if [ -n "$record" ]; then
-            printf '### Phase 3 browser conformance record\n\n%s\n' "$record" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   msrv:
@@ -117,11 +157,11 @@ jobs:
           cargo rustc -p mycelium-rust-guest-fixture --target wasm32-unknown-unknown -- -C link-arg=--max-memory=67108864
           mkdir -p target/wasm-fixtures
           clang --target=wasm32-unknown-unknown -std=c11 -nostdlib \
-            -Wl,--no-entry -Wl,--export-memory -Wl,--allow-undefined \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
             -Isdk/c/include tests/fixtures/c-guest/guest.c \
             -o target/wasm-fixtures/mycelium_c_guest.wasm
           clang++ --target=wasm32-unknown-unknown -std=c++17 -nostdlib -fno-exceptions -fno-rtti \
-            -Wl,--no-entry -Wl,--export-memory -Wl,--allow-undefined \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
             -Isdk/c/include tests/fixtures/cpp-guest/guest.cpp \
             -o target/wasm-fixtures/mycelium_cpp_guest.wasm
           rust_fixture="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"

@@ -1,9 +1,11 @@
 const MAX_RELEASE_BYTES = 1 * 1024 * 1024;
 const MAX_KEY_BYTES = 16 * 1024;
-const MAX_WASM_BYTES = 128 * 1024 * 1024;
+const MAX_WASM_BYTES = 64 * 1024 * 1024;
 const MAX_UI_BYTES = 32 * 1024;
 const MAX_LOG_BYTES = 8 * 1024;
 const CALL_TIMEOUT_MS = 5000;
+const GUEST_EVENTS_PER_MINUTE = 120;
+const GUEST_EVENT_WINDOW_MS = 60_000;
 const VERSION_FLOOR_PREFIX = "mycelium.version-floor.v0:";
 let activeLaunchController;
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
@@ -121,8 +123,13 @@ export function rejectDuplicateJsonKeys(text) {
 }
 
 function isLocalOrIpHost(hostname) {
-  return hostname.startsWith("[") || /^\d+(?:\.\d+){3}$/.test(hostname) || hostname === "localhost" ||
-    hostname.endsWith(".localhost") || hostname.endsWith(".local") || hostname.endsWith(".internal");
+  // URL canonicalization folds alternate IPv4 spellings (127.1, integer, hex,
+  // octal) into dotted decimal. Block all IP literals, not only private ranges;
+  // this is defense in depth and does not constrain DNS resolution/rebinding.
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  return host.startsWith("[") || /^\d+(?:\.\d+){3}$/.test(host) ||
+    host === "localhost" || host.endsWith(".localhost") ||
+    [".local", ".internal", ".lan", ".home", ".home.arpa", ".corp", ".intranet"].some((suffix) => host.endsWith(suffix));
 }
 
 function validHex(value, length) {
@@ -240,6 +247,13 @@ export function compareSemver(left, right) {
     else if (a.prerelease[index] !== b.prerelease[index]) return a.prerelease[index] < b.prerelease[index] ? -1 : 1;
   }
   return 0;
+}
+
+export function admitGuestEvent(timestamps, now) {
+  while (timestamps.length > 0 && now - timestamps[0] >= GUEST_EVENT_WINDOW_MS) timestamps.shift();
+  if (timestamps.length >= GUEST_EVENTS_PER_MINUTE) return false;
+  timestamps.push(now);
+  return true;
 }
 
 function checkVersionFloor(release) {
@@ -360,11 +374,19 @@ async function verifyAndLoad(originText, pin, signal, beforeArtifact = () => und
     throw new Error("artifact URL escaped the selected release origin");
   }
   const artifact = await fetchBytes(artifactUrl, MAX_WASM_BYTES, "Wasm artifact", signal);
-  if (artifact.byteLength !== release.payload.artifact.size) throw new Error("artifact size does not match signed descriptor");
+  await verifyArtifactCommitment(release, artifact);
+  return { release, artifact, networkOrigins, launchAuthorization };
+}
+
+export async function verifyArtifactCommitment(release, artifact) {
+  if (artifact.byteLength !== release.payload.artifact.size) {
+    throw new Error("artifact size does not match signed descriptor");
+  }
   const artifactHash = new Uint8Array(await crypto.subtle.digest("SHA-256", artifact));
   const artifactHashHex = [...artifactHash].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  if (artifactHashHex !== release.payload.artifact.sha256) throw new Error("artifact digest does not match signed descriptor");
-  return { release, artifact, networkOrigins, launchAuthorization };
+  if (artifactHashHex !== release.payload.artifact.sha256) {
+    throw new Error("artifact digest does not match signed descriptor");
+  }
 }
 
 export function sectionHasStartSection(wasm) {
@@ -508,7 +530,10 @@ function requestNetworkConsent(app, origins) {
   }));
   dialog.returnValue = "deny";
   return new Promise((resolve) => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue === "allow"), { once: true });
+    dialog.addEventListener("close", () => {
+      const granted = dialog.returnValue === "allow";
+      resolve(granted);
+    }, { once: true });
     dialog.showModal();
   });
 }
@@ -544,12 +569,13 @@ async function launch(origin, pin, signal) {
   const versionFloor = verified.launchAuthorization;
   document.querySelector("#cancel-launch").hidden = true;
   if (sectionHasStartSection(verified.artifact)) throw new Error("ABI v0 modules must not contain an implicit Wasm start section");
-  saveVersionFloor(versionFloor);
   setStatus(`Verified ${verified.release.payload.app.id}@${verified.release.payload.app.version}; loading guest locally…`);
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module", name: "mycelium-guest" });
   window.currentGuestWorker = worker;
   let activeUi = new Map();
   let eventsEnabled = false;
+  let guestCallInFlight = false;
+  const guestEventTimes = [];
   let callTimer;
   const armCallTimeout = () => {
     clearTimeout(callTimer);
@@ -565,6 +591,15 @@ async function launch(origin, pin, signal) {
       setStatus("This event is unavailable or does not match the current guest UI.", "error");
       return;
     }
+    if (guestCallInFlight) {
+      setStatus("Guest is still processing an event; additional input was not queued.", "error");
+      return;
+    }
+    if (!admitGuestEvent(guestEventTimes, performance.now())) {
+      setStatus("Guest event rate limit reached; input is paused for this launch.", "error");
+      return;
+    }
+    guestCallInFlight = true;
     armCallTimeout();
     worker.postMessage({ type: "event", event });
   };
@@ -572,13 +607,21 @@ async function launch(origin, pin, signal) {
     const message = event.data;
     if (message.type === "started" || message.type === "event_done") {
       clearTimeout(callTimer);
+      if (message.type === "event_done") guestCallInFlight = false;
       if (message.type === "started" && message.status !== 0) {
         worker.terminate();
         setStatus(`Guest startup failed with status ${message.status}.`, "error");
         return;
       }
       if (message.type === "started") {
+        try { saveVersionFloor(versionFloor); }
+        catch (error) {
+          worker.terminate();
+          setStatus(error.message, "error");
+          return;
+        }
         eventsEnabled = message.events === true;
+        worker.postMessage({ type: "activate" });
         setStatus(`Running ${verified.release.payload.app.id}@${verified.release.payload.app.version} locally; no persistent app cache was created${eventsEnabled ? "" : "; guest events are unavailable"}.`, "success");
       }
     } else if (message.type === "ui") {
@@ -588,20 +631,23 @@ async function launch(origin, pin, signal) {
       try { renderFrame(message); }
       catch (error) { worker.terminate(); setStatus(error.message, "error"); }
     } else if (message.type === "network_callback_start") {
+      guestCallInFlight = true;
       armCallTimeout();
     } else if (message.type === "network_complete") {
+      guestCallInFlight = false;
       clearTimeout(callTimer);
       console.info("Mycelium HTTPS request completed with status:", message.status);
     } else if (message.type === "log") {
       console.info("Mycelium guest:", message.text);
     } else if (message.type === "error") {
       clearTimeout(callTimer);
+      guestCallInFlight = false;
       worker.terminate();
       setStatus(message.message, "error");
     }
   };
-  worker.onerror = () => { clearTimeout(callTimer); setStatus("Guest worker failed; it has been stopped.", "error"); };
-  worker.onmessageerror = () => { clearTimeout(callTimer); worker.terminate(); setStatus("Guest worker sent an unreadable message.", "error"); };
+  worker.onerror = () => { clearTimeout(callTimer); guestCallInFlight = false; setStatus("Guest worker failed; it has been stopped.", "error"); };
+  worker.onmessageerror = () => { clearTimeout(callTimer); guestCallInFlight = false; worker.terminate(); setStatus("Guest worker sent an unreadable message.", "error"); };
   const guestBytes = verified.artifact;
   worker.postMessage({ type: "init", bytes: guestBytes.buffer, networkOrigins: verified.networkOrigins }, [guestBytes.buffer]);
   armCallTimeout();
@@ -641,6 +687,9 @@ function initPage() {
     } finally {
       button.disabled = false;
       cancelButton.hidden = true;
+      // The consent dialog opens after async verification, so native focus
+      // restoration can land on <body>. Restore focus after re-enabling launch.
+      button.focus();
       activeLaunchController = undefined;
     }
   });
