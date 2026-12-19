@@ -4,8 +4,8 @@
 
 ## Current baseline
 
-- **Phase 1 — portable core: substantial prototype, exit gate not yet established.** The repository has ABI v0, signed release verification, trust pins/transitions and optional rollback state, a Wasmi host with fuel/resource limits, Rust/C/C++ fixtures, and browser/native tests. A deterministic Rust/browser release-signature and artifact vector is now shared in CI; broader ABI conformance vectors across C/C++ and both hosts remain. Other open proof includes the required C/C++ framebuffer/game path in the same native host, reproducibility evidence, deeper hostile-input fuzzing, and an audited capability/rollback/recovery policy. Native network and persistent storage are deliberately unsupported today.
-- **Phase 2 — multiple manifestations: partial.** A browser worker/host and Chromium E2E exist; PDF/media is intentionally not an execution target. The required C/C++ game running in both native and browser hosts, a tested host/capability matrix, and a PDF-safe compatibility/receipt decision still need explicit evidence. Chromium-only prototype evidence is not a supported-browser matrix.
+- **Phase 1 — portable core: substantial prototype, exit gate not yet established.** The repository has ABI v0, signed release verification, trust pins/transitions and optional rollback state, a Wasmi host with fuel/resource limits, Rust/C/C++ fixtures, and browser/native tests. A deterministic Rust/browser release-signature and artifact vector is now shared in CI; broader ABI conformance vectors across C/C++ and both hosts remain. The compiled C++ framebuffer fixture now handles host input in the native host. Reproducibility evidence, deeper hostile-input fuzzing, and a reviewed capability/rollback/recovery policy remain open. Native network and persistent storage are deliberately unsupported today.
+- **Phase 2 — multiple manifestations: partial.** A small interactive C++ framebuffer fixture now runs through both the native host and real Chromium E2E, with button input moving a rendered pixel. A browser worker/host and Chromium E2E also exist; PDF/media is intentionally not an execution target. A supported browser/toolchain matrix and a PDF-safe compatibility/receipt decision still need explicit evidence. Chromium-only prototype evidence is not a supported-browser matrix.
 - **Phase 3 — publishing and app-store-optional launch: prototype demonstrated in CI, not production-accepted.** The CLI stages local publishing output; direct HTTPS launch, the browser launcher/embed path, optional HTTPS discovery, and an OS-credential-store-backed native CLI catalog exist. There is no hosted public index, peer transport, mirror/relay failover, persistent/offline policy, or live developer-controlled deployment evidence. The catalog is a shortcut, not publisher trust or hardware rollback protection.
 
 ## Ordered work packages
@@ -24,7 +24,7 @@ Before expanding features, record decisions in the protocol docs:
 ### WP1 — Close Phase 1: one portable, verifiable core
 
 1. Extend the initial shared Rust/browser release vector (`tests/vectors/release-v0/`) into release/ABI conformance vectors consumed by Rust, C/C++, native, and browser implementations. Include valid, malformed, unknown-critical-field, oversized, duplicate-field, signature, digest, and capability-diff cases.
-2. Complete the C/C++ framebuffer/game fixture and run the same signed fixture through the native host; document compiler flags and host ABI adapter requirements.
+2. The minimal C++ framebuffer/input fixture now runs through the native host. Extend cross-language conformance beyond it, and document compiler flags and host ABI adapter requirements for the supported C/C++ paths.
 3. Test trust behavior end-to-end: wrong app/key, unauthorized transition, revoked key/release, downgrade, corrupt or restored state, recovery, and failure before guest startup. Clarify that OS credential-store state is not a hardware monotonic counter.
 4. Verify the guest boundary: no undeclared/ambient imports; unsupported network, storage, sensors, and identity fail closed; bounded memory/table/fuel/host-call/output behavior is tested under exhaustion.
 5. Add sustained coverage-guided fuzzing for package/manifest and native Wasm parser/host boundaries, retaining the current deterministic regression seeds. Add minimized regression cases for every discovered issue.
@@ -34,13 +34,13 @@ Before expanding features, record decisions in the protocol docs:
 
 ### WP2 — Close Phase 2: demonstrate distinct hosts honestly
 
-1. Run a C/C++ game fixture in both native and browser hosts using the declared ABI, and a Rust app fixture through the browser host. Compare defined behavior vectors rather than claiming identical performance or APIs.
+1. A minimal interactive C++ framebuffer fixture now runs in both the native host and real Chromium E2E using the declared ABI. Extend this beyond the pixel-movement probe, and exercise the Rust fixture in a real browser (it currently runs in the browser-worker test harness). Compare defined behavior vectors rather than claiming identical performance or APIs.
 2. Expand real-browser checks beyond Chromium for each proposed supported engine. Cover secure context, Worker/Wasm behavior, CSP/embedding, CORS, origin isolation, storage, consent, cancellation, and fail-closed behavior. Pin and report browser and toolchain versions.
 3. Exercise host-specific abuse cases, especially URL/DNS rebinding, IPv4/IPv6 loopback/private/link-local/metadata destinations, redirects, proxy settings, and permission denial wherever a host-mediated network path exists. Do not rely on a hostname preflight as a connection-time control.
 4. Publish native/browser/PDF capability and security matrices: supported, unsupported, and untested capabilities; limits; known differences; and exact runtime/browser/compiler versions. PDF rows must explicitly be inert-only.
 5. Produce a compatibility report that tells an app requiring code execution/network/GPS it cannot run in an inert PDF profile; test any receipt/handoff output as data, never code.
 
-**Phase 2 exit evidence:** the same C/C++ game fixture runs in native and browser hosts; a Rust browser fixture works; browser/toolchain combinations are listed and tested; PDF/media remains inert; matrices and unsupported cases are visible.
+**Phase 2 exit evidence:** the small interactive C++ framebuffer fixture now runs in native and Chromium hosts; a Rust browser-worker fixture is exercised in CI. Still required are a defined supported-browser/toolchain matrix, broader host/capability matrices, and the inert-PDF compatibility/receipt decision with unsupported cases visible.
 
 ### WP3 — Close the Phase 3 vertical slice on developer-controlled HTTPS
 
