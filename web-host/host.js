@@ -535,8 +535,12 @@ function requestNetworkConsent(app, origins) {
       // This prompt opens after asynchronous descriptor/key fetches, so the
       // browser's implicit dialog focus restoration may target <body>. Restore
       // keyboard focus deliberately to the launch control on either decision.
-      document.querySelector("#launch")?.focus();
-      resolve(granted);
+      // Let the browser finish its native dialog focus-restoration step first;
+      // it may otherwise overwrite this focus() call with <body>.
+      setTimeout(() => {
+        document.querySelector("#launch")?.focus();
+        resolve(granted);
+      }, 0);
     }, { once: true });
     dialog.showModal();
   });
