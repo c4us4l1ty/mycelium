@@ -515,6 +515,11 @@ function requestNetworkConsent(app, origins) {
 
 async function launch(origin, pin, signal) {
   if (typeof Worker === "undefined" || !globalThis.crypto?.subtle) throw new Error("this browser lacks required Worker or WebCrypto support");
+  const closeConsentOnAbort = () => {
+    const dialog = document.querySelector("#network-consent");
+    if (dialog?.open) { dialog.returnValue = "deny"; dialog.close(); }
+  };
+  signal.addEventListener("abort", closeConsentOnAbort, { once: true });
   const timeout = setTimeout(() => activeLaunchController?.abort(), 30_000);
   let verified;
   try {
@@ -532,7 +537,10 @@ async function launch(origin, pin, signal) {
   catch (error) {
     if (signal.aborted) throw new Error("release transfer interrupted or timed out; guest was not started");
     throw error;
-  } finally { clearTimeout(timeout); }
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener("abort", closeConsentOnAbort);
+  }
   const versionFloor = verified.launchAuthorization;
   document.querySelector("#cancel-launch").hidden = true;
   if (sectionHasStartSection(verified.artifact)) throw new Error("ABI v0 modules must not contain an implicit Wasm start section");

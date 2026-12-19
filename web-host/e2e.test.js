@@ -424,6 +424,22 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     assert.equal(backendRequests.length, 2, "an interrupted transfer cannot start app code");
     stallArtifact = false;
 
+    // Canceling the consent prompt aborts the launch request, not only its visual dialog.
+    const canceledConsentPage = await context.newPage();
+    await canceledConsentPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+    await canceledConsentPage.locator("#key-id").fill(keyId);
+    const canceledConsentTransferStart = publisherTransfers.length;
+    await canceledConsentPage.locator("#launch").click();
+    await canceledConsentPage.locator("#network-consent").waitFor({ state: "visible" });
+    await canceledConsentPage.locator("#network-consent").getByRole("button", { name: "Cancel launch" }).click();
+    await canceledConsentPage.waitForFunction(() => document.querySelector("#status").textContent.includes("not granted"));
+    assert.equal(await canceledConsentPage.locator("#network-consent").evaluate((dialog) => dialog.open), false,
+      "canceling consent must close the modal promptly");
+    assert.deepEqual(publisherTransfers.slice(canceledConsentTransferStart).map((transfer) => transfer.path).sort(),
+      ["/apps/demo/publisher.public.json", "/apps/demo/release.json"],
+      "canceling consent must not transfer the Wasm artifact");
+    assert.equal(backendRequests.length, 2);
+
     // Offline at launch fails before execution; no cached artifact is silently used.
     const offlinePage = await context.newPage();
     await offlinePage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
