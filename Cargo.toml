@@ -28,4 +28,4 @@ clap = { version = "4", features = ["derive"] }
 wasmparser = "0.224"
 url = "2"
 anyhow = "1"
-keyring = "4.2"
+keyring = { version = "=3.6.3", default-features = false, features = ["apple-native", "windows-native", "linux-native-sync-persistent", "crypto-rust", "vendored"] }

@@ -9,6 +9,7 @@
 //! serialize state advances; the underlying credential APIs do not provide a
 //! portable compare-and-swap operation.
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use keyring::Entry;
 use mycelium_core::{
     advance_trust_state, artifact_sha256, PublisherPublicKey, PublisherTrustPin,
@@ -135,22 +136,43 @@ pub struct OsCredentialBackend;
 
 impl TrustStateBackend for OsCredentialBackend {
     fn read(&self, app_id: &str) -> Result<Option<String>, TrustStoreError> {
-        let entry = entry_for(app_id)?;
-        match entry.get_password() {
-            Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(TrustStoreError::Backend(error.to_string())),
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = app_id;
+            return Err(TrustStoreError::Backend(
+                "no OS credential-store backend is configured for this platform".into(),
+            ));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            let entry = entry_for(app_id)?;
+            match entry.get_password() {
+                Ok(value) => Ok(Some(value)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(error) => Err(TrustStoreError::Backend(error.to_string())),
+            }
         }
     }
 
     fn write(&self, app_id: &str, value: &str) -> Result<(), TrustStoreError> {
-        let entry = entry_for(app_id)?;
-        entry
-            .set_password(value)
-            .map_err(|error| TrustStoreError::Backend(error.to_string()))
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (app_id, value);
+            return Err(TrustStoreError::Backend(
+                "no OS credential-store backend is configured for this platform".into(),
+            ));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            let entry = entry_for(app_id)?;
+            entry
+                .set_password(value)
+                .map_err(|error| TrustStoreError::Backend(error.to_string()))
+        }
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn entry_for(app_id: &str) -> Result<Entry, TrustStoreError> {
     // Avoid exposing app identifiers as credential-store account names and
     // stay within platform-specific account-name limits.
