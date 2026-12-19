@@ -258,7 +258,7 @@ fn persist_release_version_state(path: &Path, state: &ReleaseVersionState) -> Re
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut bytes = Vec::new();
-    file.by_ref()
+    std::io::Read::by_ref(&mut file)
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .with_context(|| format!("reading {}", path.display()))?;
