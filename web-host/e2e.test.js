@@ -547,6 +547,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     assert(hostileMessages.some((message) => message.includes("frame-ancestors")), "unlisted embedding origins must be blocked by CSP");
 
     // Cold launch has no artifact cache: the publisher is fetched again. A 503 leaves the app stopped.
+    const backendRequestsBeforeOutage = backendRequests.length;
     failRelease = true;
     const outagePage = await context.newPage();
     await outagePage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
@@ -555,7 +556,8 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await outagePage.locator("#status").waitFor({ state: "visible" });
     await outagePage.waitForFunction(() => document.querySelector("#status").textContent.includes("503"));
     assert.equal(await outagePage.locator("#app").isVisible(), false);
-    assert.equal(backendRequests.length, 3, "failed release retrieval must not start the guest or call its backend");
+    assert.equal(backendRequests.length, backendRequestsBeforeOutage,
+      "failed release retrieval must not start the guest or call its backend");
 
     const measuredTransfers = publisherTransfers.slice(transferByteStart);
     const artifactTransfers = measuredTransfers.filter((transfer) => transfer.path.endsWith("app.wasm")).length;
@@ -568,6 +570,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; 3 guests started, failed-startup egress/UI suppressed, tampered artifact rejected; ${completedResponseBytes} complete publisher-response bytes counted (stale/interrupted metadata included, partial bytes excluded); canceled after ${interruptedArtifactBytes}/${artifact.byteLength} artifact bytes; rollback, offline, and 503 failed closed; no artifact cache reused.`);
 
     if (process.env.MYCELIUM_CPP_FIXTURE_WASM) {
+      const backendRequestsBeforeCppFixture = backendRequests.length;
       failRelease = false;
       const cppArtifact = readFileSync(process.env.MYCELIUM_CPP_FIXTURE_WASM);
       publishNextArtifact(cppArtifact);
@@ -590,11 +593,13 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
           Array.from(canvas.getContext("2d").getImageData(4, 4, 1, 1).data).join(",") === "24,128,220,255";
       });
       assert.deepEqual(await canvasPixel(3, 4), [0, 0, 0, 255], "C++ game event must clear the previous player position");
-      assert.equal(backendRequests.length, 3, "the framebuffer fixture has no network import or backend traffic");
+      assert.equal(backendRequests.length, backendRequestsBeforeCppFixture,
+        "the framebuffer fixture has no network import or backend traffic");
       console.log("Phase 2 C++ browser record: signed C++ framebuffer guest started in the selected browser engine and moved its pixel through a host button event.");
     }
 
     if (process.env.MYCELIUM_C_FIXTURE_WASM) {
+      const backendRequestsBeforeCFixture = backendRequests.length;
       const cArtifact = readFileSync(process.env.MYCELIUM_C_FIXTURE_WASM);
       publishNextArtifact(cArtifact);
       publishNextRelease("0.4.0");
@@ -616,11 +621,13 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
           Array.from(canvas.getContext("2d").getImageData(4, 4, 1, 1).data).join(",") === "24,128,220,255";
       });
       assert.deepEqual(await canvasPixel(3, 4), [0, 0, 0, 255], "C event must clear the previous pixel");
-      assert.equal(backendRequests.length, 3, "the C framebuffer fixture has no network import or backend traffic");
+      assert.equal(backendRequests.length, backendRequestsBeforeCFixture,
+        "the C framebuffer fixture has no network import or backend traffic");
       console.log("Phase 2 C browser record: signed C framebuffer guest started in the selected browser engine and moved its pixel through a host button event.");
     }
 
     if (process.env.MYCELIUM_RUST_FIXTURE_WASM) {
+      const backendRequestsBeforeRustFixture = backendRequests.length;
       const rustArtifact = readFileSync(process.env.MYCELIUM_RUST_FIXTURE_WASM);
       publishNextArtifact(rustArtifact);
       publishNextRelease("0.5.0");
@@ -646,7 +653,8 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       });
       assert.deepEqual(await canvasPixel(3, 4), [0, 0, 0, 255], "Rust event must clear the previous pixel");
       assert(rustLogs.some((line) => line.includes("Rust guest fixture started")), "Rust SDK fixture must run in the selected browser engine Wasm runtime");
-      assert.equal(backendRequests.length, 3, "the Rust ABI fixture has no network import or backend traffic");
+      assert.equal(backendRequests.length, backendRequestsBeforeRustFixture,
+        "the Rust ABI fixture has no network import or backend traffic");
       console.log("Phase 2 Rust browser record: signed Rust framebuffer guest started in the selected browser engine and moved its pixel through a host button event.");
     }
     await context.close();
