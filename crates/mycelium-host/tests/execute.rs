@@ -12,9 +12,9 @@ use wasm_consts::*;
 
 use ed25519_dalek::SigningKey;
 use mycelium_core::{
-    artifact_sha256, sign_release, AppIdentity, ArtifactDescriptor, PublisherPublicKey,
-    PublisherTrustPin, PublisherTrustState, ReleasePayload, SignedRelease, HOST_ABI,
-    RELEASE_FORMAT, TRUST_PIN_FORMAT,
+    artifact_sha256, sign_release, AppIdentity, ArtifactDescriptor, CapabilityRequest,
+    PublisherPublicKey, PublisherTrustPin, PublisherTrustState, ReleasePayload, SignedRelease,
+    HOST_ABI, RELEASE_FORMAT, TRUST_PIN_FORMAT, TRUST_STATE_FORMAT,
 };
 use mycelium_host::{
     execute_release, execute_release_with_events, start_pinned_session, start_trust_state_session,
@@ -26,6 +26,13 @@ const VALID_EVENT: &str =
 
 /// Sign `wasm` as the `test.app` release and return the trusted key.
 fn signed(wasm: &[u8]) -> (SignedRelease, PublisherPublicKey) {
+    signed_with_capabilities(wasm, vec![])
+}
+
+fn signed_with_capabilities(
+    wasm: &[u8],
+    capabilities: Vec<CapabilityRequest>,
+) -> (SignedRelease, PublisherPublicKey) {
     let payload = ReleasePayload {
         format: RELEASE_FORMAT.to_string(),
         app: AppIdentity {
@@ -41,7 +48,7 @@ fn signed(wasm: &[u8]) -> (SignedRelease, PublisherPublicKey) {
             size: wasm.len() as u64,
             sha256: artifact_sha256(wasm),
         },
-        capabilities: vec![],
+        capabilities,
     };
     sign_release(payload, &SigningKey::from_bytes(&[7u8; 32])).expect("sign release")
 }
@@ -100,6 +107,44 @@ fn zero_start_status_succeeds() {
     assert_eq!(out.status, 0);
     assert!(out.ui.is_none());
     assert!(out.frame.is_none());
+}
+
+#[test]
+fn signed_but_unsupported_capabilities_fail_closed_before_execution() {
+    let (release, key) = signed_with_capabilities(
+        STATUS0,
+        vec![
+            CapabilityRequest::NetworkEgress {
+                origins: vec!["https://api.example".into()],
+            },
+            CapabilityRequest::LocalStorage { quota_bytes: 4096 },
+        ],
+    );
+    let expected = "network_egress, local_storage";
+
+    for result in [
+        execute_release(&release, &key, STATUS0).map(|_| ()),
+        start_pinned_session(&release, &pin_for(&release, &key), &key, STATUS0).map(|_| ()),
+        start_trust_state_session(
+            &release,
+            &PublisherTrustState {
+                format: TRUST_STATE_FORMAT.into(),
+                app_id: release.payload.app.id.clone(),
+                key_id: key.key_id.clone(),
+                sequence: 0,
+            },
+            &key,
+            STATUS0,
+        )
+        .map(|_| ()),
+    ] {
+        match result {
+            Err(ExecutionError::UnsupportedCapabilities { capabilities }) => {
+                assert_eq!(capabilities, expected);
+            }
+            other => panic!("expected unsupported-capability rejection, got {other:?}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

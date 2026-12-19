@@ -69,7 +69,7 @@ The proposed event schema is `schema/event-v0.schema.json`. Every event has `abi
 
 ## Capabilities and network
 
-A release may declare capabilities, but declaration is only a request. The host must deny unsupported or ungranted requests. This ABI proposal does not yet define a network import, persistent storage import, device/sensor access, or payment API. In particular, a food-delivery app's HTTPS backend requires a separately reviewed, scoped network capability; it must not inherit ambient browser or native networking by accident.
+A release may declare capabilities, but declaration is only a request. The host must deny unsupported or ungranted requests. The current Rust reference host rejects releases declaring either `network_egress` or `local_storage` before guest execution. This ABI proposal does not yet define a network import, persistent storage import, device/sensor access, or payment API. In particular, a food-delivery app's HTTPS backend requires a separately reviewed, scoped network capability; it must not inherit ambient browser or native networking by accident.
 
 ## Resource and failure behavior
 

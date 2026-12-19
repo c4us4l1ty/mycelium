@@ -26,7 +26,9 @@
 //!
 //! Execution runs under a finite fuel budget (metered Wasm instructions
 //! — not a wall-clock deadline) and store resource limits (memory and
-//! table budgets). [`ExecutionError::StartFailed`] means a nonzero
+//! table budgets). Signed releases requesting network egress or persistent
+//! storage are rejected before guest execution because ABI v0 does not yet
+//! provide those imports. [`ExecutionError::StartFailed`] means a nonzero
 //! `mycelium_start` status: all UI and frame output submitted before the
 //! failure is discarded and no events are dispatched.
 //!
@@ -57,10 +59,29 @@ pub use limits::ExecutionLimits;
 pub use output::{ExecutionOutput, SubmittedFrame};
 
 use mycelium_core::{
-    verify_artifact, verify_pinned_release_artifact, verify_trust_state_release,
+    verify_artifact, verify_pinned_release_artifact, verify_trust_state_release, CapabilityRequest,
     PublisherPublicKey, PublisherTrustPin, PublisherTrustState, SignedRelease,
 };
 use mycelium_trust_store::{OsTrustStore, TrustStoreError};
+
+fn ensure_supported_capabilities(release: &SignedRelease) -> Result<(), ExecutionError> {
+    if release.payload.capabilities.is_empty() {
+        return Ok(());
+    }
+    let names = release
+        .payload
+        .capabilities
+        .iter()
+        .map(|capability| match capability {
+            CapabilityRequest::NetworkEgress { .. } => "network_egress",
+            CapabilityRequest::LocalStorage { .. } => "local_storage",
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(ExecutionError::UnsupportedCapabilities {
+        capabilities: names,
+    })
+}
 
 /// Verify the app-specific publisher pin and artifact, then start one live
 /// guest instance using default execution limits.
@@ -86,6 +107,7 @@ pub fn start_pinned_session_with_limits(
     limits: ExecutionLimits,
 ) -> Result<GuestSession, ExecutionError> {
     verify_pinned_release_artifact(release, pin, trusted_key, wasm)?;
+    ensure_supported_capabilities(release)?;
     executor::start_verified_inner(wasm, limits, None)
 }
 
@@ -103,6 +125,7 @@ pub fn start_trust_state_session(
 ) -> Result<GuestSession, ExecutionError> {
     verify_trust_state_release(release, state, trusted_key)?;
     verify_artifact(release, wasm)?;
+    ensure_supported_capabilities(release)?;
     executor::start_verified_inner(wasm, ExecutionLimits::default(), None)
 }
 

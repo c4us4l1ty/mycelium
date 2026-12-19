@@ -365,6 +365,7 @@ pub(crate) fn execute_inner(
     events: &[&str],
 ) -> Result<ExecutionOutput, ExecutionError> {
     verify_release_artifact(release, trusted_key, wasm)?;
+    super::ensure_supported_capabilities(release)?;
     let mut session = start_verified_inner(wasm, limits, Some(events))?;
     for event_json in events {
         session.dispatch_event(event_json)?;

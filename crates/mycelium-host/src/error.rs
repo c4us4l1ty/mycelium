@@ -20,6 +20,11 @@ pub enum ExecutionError {
     #[error("wasm module validation failed: {0}")]
     InvalidModule(String),
 
+    /// A signed release requests capabilities that this host does not provide.
+    /// ABI v0 currently has no network or storage imports, so requests fail closed.
+    #[error("host does not support requested release capabilities: {capabilities}")]
+    UnsupportedCapabilities { capabilities: String },
+
     /// The module contains a Wasm start section. The host never lets a
     /// module-level start section run; the guest exports `mycelium_start`
     /// and the host invokes it explicitly.
