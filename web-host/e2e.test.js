@@ -435,6 +435,21 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     assert.equal(backendRequests.length, 2, "offline launch cannot use an unrequested or cached app artifact");
     await context.setOffline(false);
 
+    // A modified artifact with a still-valid signed descriptor must fail the digest check before worker startup.
+    const trustedArtifact = artifact;
+    artifact = Buffer.from(artifact);
+    artifact[artifact.length - 1] ^= 0x01;
+    const tamperedPage = await context.newPage();
+    await tamperedPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+    await tamperedPage.locator("#key-id").fill(keyId);
+    await tamperedPage.locator("#launch").click();
+    await tamperedPage.locator("#network-consent").waitFor({ state: "visible" });
+    await tamperedPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
+    await tamperedPage.waitForFunction(() => document.querySelector("#status").textContent.includes("artifact digest does not match"));
+    assert.equal(await tamperedPage.locator("#app").isVisible(), false);
+    assert.equal(backendRequests.length, 2, "artifact tampering must be detected before guest code and backend requests");
+    artifact = trustedArtifact;
+
     // Developer website/subdomain host: a separate publisher origin embeds the runtime host.
     const sitePage = await context.newPage();
     const embeddedLogs = [];
@@ -481,13 +496,13 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     assert.equal(backendRequests.length, 3, "failed release retrieval must not start the guest or call its backend");
 
     const measuredTransfers = publisherTransfers.slice(transferByteStart);
-    const successfulArtifactFetches = measuredTransfers.filter((transfer) => transfer.path.endsWith("app.wasm")).length;
-    assert.equal(successfulArtifactFetches, 3, "the initial, updated, and embedded launches each transfer the selected artifact; no persistent cache is reused");
-    assert.equal(measuredTransfers.length, 13,
-      "three launches transfer descriptor, key, and artifact; stale and interrupted attempts transfer metadata only");
+    const artifactTransfers = measuredTransfers.filter((transfer) => transfer.path.endsWith("app.wasm")).length;
+    assert.equal(artifactTransfers, 4, "three launches transfer the selected artifact; one tampered artifact is transferred but rejected before execution");
+    assert.equal(measuredTransfers.length, 16,
+      "three launches transfer descriptor, key, and artifact; stale/interrupted attempts stop after metadata; the tampered attempt transfers one artifact");
     const completedResponseBytes = measuredTransfers.reduce((total, transfer) => total + transfer.size, 0);
     assert(completedResponseBytes > 0);
-    console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; ${successfulArtifactFetches} artifacts launched; ${completedResponseBytes} complete publisher-response bytes counted (stale/interrupted metadata included, partial bytes excluded); canceled after ${interruptedArtifactBytes}/${artifact.byteLength} artifact bytes; rollback, offline, and 503 failed closed; no artifact cache reused.`);
+    console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; 3 artifacts launched, 1 tampered artifact rejected; ${completedResponseBytes} complete publisher-response bytes counted (stale/interrupted metadata included, partial bytes excluded); canceled after ${interruptedArtifactBytes}/${artifact.byteLength} artifact bytes; rollback, offline, and 503 failed closed; no artifact cache reused.`);
     await context.close();
   } finally {
     await browser?.close();
