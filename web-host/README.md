@@ -22,7 +22,20 @@ A developer page can link to a compatible host, or embed it in an iframe, with t
   referrerpolicy="no-referrer"></iframe>
 ```
 
-The iframe example assumes the host is served from an origin different from its embedding page (for example, `runtime.example.com` embedded by `publisher.example.com`). The `allow-same-origin` sandbox token is needed by some browsers for the host's dedicated Worker; do not use this combination when the host and parent are same-origin, because the parent could undo the sandbox. For a self-hosted experience, put these static host files on a separate developer-controlled host/subdomain and set a restrictive response-header CSP. Adapt `connect-src` to the exact release origin and `frame-ancestors` to the exact embedding site; do not use a broad wildcard. The app must still be fetched at launch. The browser host has no persistent app cache. A visible **Cancel transfer** action aborts an in-progress release fetch; the worker is not created until descriptor, key, and complete artifact verification succeed. Offline starts and interrupted transfers fail closed.
+The iframe example assumes the host is served from an origin different from its embedding page (for example, `runtime.example.com` embedded by `publisher.example.com`). The `allow-same-origin` sandbox token is needed by some browsers for the host's dedicated Worker; do not use this combination when the host and parent are same-origin, because the parent could undo the sandbox. For a self-hosted experience, put these static host files on a separate developer-controlled host/subdomain and set a restrictive response-header CSP. Adapt `connect-src` to the exact release/API origins and `frame-ancestors` to the exact embedding site; do not use a broad wildcard. The app must still be fetched at launch. The browser host has no persistent app cache.
+
+### Self-host deployment headers
+
+Set headers at the **host origin** (not in guest HTML). Replace the example origins with exact values; if a CDN or reverse proxy serves this host, configure and verify the headers there too:
+
+```http
+Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; connect-src 'self' https://publisher.example https://api.example; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors https://www.publisher.example; form-action 'self'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+Permissions-Policy: camera=(), microphone=(), geolocation=(), usb=(), payment=()
+```
+
+`'wasm-unsafe-eval'` is needed by browsers that enforce CSP on WebAssembly compilation; omit unused origins, never use `*`, and keep the host/runtime on a distinct origin from the publisher's page. The publisher page should separately allow only the host origin in its `frame-src` policy. The supplied iframe's sandbox deliberately has no top-navigation or popup permissions. Test the exact headers, browser versions, and CDN behavior before deployment; the test fixture covers only its Chromium/CSP setup. A visible **Cancel transfer** action aborts an in-progress release fetch; the worker is not created until descriptor, key, and complete artifact verification succeed. Offline starts and interrupted transfers fail closed.
 
 ## What it checks and runs
 
