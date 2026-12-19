@@ -76,7 +76,7 @@ fn main() -> Result<()> {
         options,
         Box::new(move |_creation_context| Ok(Box::new(app))),
     )
-    .context("running native Mycelium host window")?;
+    .map_err(|error| anyhow::anyhow!("running native Mycelium host window: {error:?}"))?;
     eprintln!("Mycelium host closed app {app_id}");
     Ok(())
 }
