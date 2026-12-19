@@ -583,6 +583,25 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       assert.equal(backendRequests.length, 3, "the framebuffer fixture has no network import or backend traffic");
       console.log("Phase 2 C++ browser record: signed C++ framebuffer guest started in Chromium and moved its pixel through a host button event.");
     }
+
+    if (process.env.MYCELIUM_RUST_FIXTURE_WASM) {
+      const rustArtifact = readFileSync(process.env.MYCELIUM_RUST_FIXTURE_WASM);
+      publishNextArtifact(rustArtifact);
+      publishNextRelease("0.4.0");
+      const rustPage = await context.newPage();
+      const rustLogs = [];
+      rustPage.on("console", (message) => rustLogs.push(message.text()));
+      await rustPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+      await rustPage.locator("#key-id").fill(keyId);
+      await rustPage.locator("#launch").click();
+      await rustPage.locator("#network-consent").waitFor({ state: "visible" });
+      await rustPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
+      await rustPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.4.0"));
+      await rustPage.waitForFunction(() => document.querySelector("#app-title").textContent === "Rust SDK fixture");
+      assert(rustLogs.some((line) => line.includes("Rust guest fixture started")), "Rust SDK fixture must run in Chromium's Wasm engine");
+      assert.equal(backendRequests.length, 3, "the Rust ABI fixture has no network import or backend traffic");
+      console.log("Phase 2 Rust browser record: signed Rust SDK fixture started and rendered in Chromium.");
+    }
     await context.close();
   } finally {
     await browser?.close();

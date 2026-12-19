@@ -75,8 +75,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p mycelium-cli
+      - name: Build Rust guest fixture for the browser host
+        run: |
+          cargo rustc -p mycelium-rust-guest-fixture --target wasm32-unknown-unknown -- -C link-arg=--max-memory=67108864
+          rust_fixture="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"
+          test -n "$rust_fixture"
+          echo "MYCELIUM_RUST_FIXTURE_WASM=$(realpath "$rust_fixture")" >> "$GITHUB_ENV"
       - name: Build C++ framebuffer fixture for the browser host
         run: |
           mkdir -p target/wasm-fixtures
