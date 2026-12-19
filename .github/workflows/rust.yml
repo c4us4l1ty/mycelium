@@ -93,6 +93,10 @@ jobs:
             echo "::error title=Browser E2E failure details::$details"
             exit "$result"
           fi
+          record="$(grep '^# Phase 3 browser record:' /tmp/mycelium-browser-e2e.log | tail -n 1 || true)"
+          if [ -n "$record" ]; then
+            printf '### Phase 3 browser conformance record\n\n%s\n' "$record" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   msrv:
     name: Minimum supported Rust (1.88)
