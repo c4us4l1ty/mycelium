@@ -4,7 +4,7 @@
 
 ## Current baseline
 
-- **Phase 1 — portable core: substantial prototype, exit gate not yet established.** The repository has ABI v0, signed release verification, trust pins/transitions and optional rollback state, a Wasmi host with fuel/resource limits, Rust/C/C++ fixtures, and browser/native tests. Remaining proof includes matching cross-language conformance vectors, the required C/C++ framebuffer/game path in the same native host, reproducibility evidence, deeper hostile-input fuzzing, and an audited capability/rollback/recovery policy. Native network and persistent storage are deliberately unsupported today.
+- **Phase 1 — portable core: substantial prototype, exit gate not yet established.** The repository has ABI v0, signed release verification, trust pins/transitions and optional rollback state, a Wasmi host with fuel/resource limits, Rust/C/C++ fixtures, and browser/native tests. A deterministic Rust/browser release-signature and artifact vector is now shared in CI; broader ABI conformance vectors across C/C++ and both hosts remain. Other open proof includes the required C/C++ framebuffer/game path in the same native host, reproducibility evidence, deeper hostile-input fuzzing, and an audited capability/rollback/recovery policy. Native network and persistent storage are deliberately unsupported today.
 - **Phase 2 — multiple manifestations: partial.** A browser worker/host and Chromium E2E exist; PDF/media is intentionally not an execution target. The required C/C++ game running in both native and browser hosts, a tested host/capability matrix, and a PDF-safe compatibility/receipt decision still need explicit evidence. Chromium-only prototype evidence is not a supported-browser matrix.
 - **Phase 3 — publishing and app-store-optional launch: prototype demonstrated in CI, not production-accepted.** The CLI stages local publishing output; direct HTTPS launch, the browser launcher/embed path, optional HTTPS discovery, and an OS-credential-store-backed native CLI catalog exist. There is no hosted public index, peer transport, mirror/relay failover, persistent/offline policy, or live developer-controlled deployment evidence. The catalog is a shortcut, not publisher trust or hardware rollback protection.
 
@@ -23,7 +23,7 @@ Before expanding features, record decisions in the protocol docs:
 
 ### WP1 — Close Phase 1: one portable, verifiable core
 
-1. Add shared release/ABI conformance vectors consumed by Rust, C/C++, native, and browser implementations. Include valid, malformed, unknown-critical-field, oversized, duplicate-field, signature, digest, and capability-diff cases.
+1. Extend the initial shared Rust/browser release vector (`tests/vectors/release-v0/`) into release/ABI conformance vectors consumed by Rust, C/C++, native, and browser implementations. Include valid, malformed, unknown-critical-field, oversized, duplicate-field, signature, digest, and capability-diff cases.
 2. Complete the C/C++ framebuffer/game fixture and run the same signed fixture through the native host; document compiler flags and host ABI adapter requirements.
 3. Test trust behavior end-to-end: wrong app/key, unauthorized transition, revoked key/release, downgrade, corrupt or restored state, recovery, and failure before guest startup. Clarify that OS credential-store state is not a hardware monotonic counter.
 4. Verify the guest boundary: no undeclared/ambient imports; unsupported network, storage, sensors, and identity fail closed; bounded memory/table/fuel/host-call/output behavior is tested under exhaustion.

@@ -31,7 +31,7 @@ A release is a JSON envelope with three fields:
 }
 ```
 
-The displayed values are schema illustrations only; this repository does not include an example app or runnable guest module. Machine-readable JSON Schemas are provided in `schema/release-v0.schema.json` and `schema/publisher-key-v0.schema.json`. They describe the field structure and basic bounds; implementations must still apply the normative validation rules below, including canonical HTTPS-origin and path checks. JSON Schema alone does not establish trust or verify signatures.
+The displayed values are schema illustrations only. A deterministic test-only cross-language vector is maintained in `tests/vectors/release-v0/` and consumed by the Rust core and browser-host verifier tests; regenerate it with `node tools/generate-release-vector.mjs`. Its embedded signing seed is public and must never be used for a real release. Machine-readable JSON Schemas are provided in `schema/release-v0.schema.json` and `schema/publisher-key-v0.schema.json`. They describe the field structure and basic bounds; implementations must still apply the normative validation rules below, including canonical HTTPS-origin and path checks. JSON Schema alone does not establish trust or verify signatures.
 
 ## Canonicalization and verification
 

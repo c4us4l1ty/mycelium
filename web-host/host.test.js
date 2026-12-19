@@ -11,6 +11,7 @@ import {
   sectionHasStartSection,
   validateRelease,
   validateUi,
+  verifyArtifactCommitment,
   verifySignedRelease,
 } from "./host.js";
 import { normalizeReleaseOrigin, validateShortcut } from "./launcher.js";
@@ -40,6 +41,11 @@ const release = {
   release_hash: "d".repeat(64),
   signature: { algorithm: "Ed25519", key_id: pin.keyId, value: "e".repeat(128) },
 };
+const sharedVectorRoot = new URL("../tests/vectors/release-v0/", import.meta.url);
+const sharedRelease = JSON.parse(readFileSync(new URL("release.json", sharedVectorRoot), "utf8"));
+const sharedPublisher = JSON.parse(readFileSync(new URL("publisher.public.json", sharedVectorRoot), "utf8"));
+const sharedTrustPin = JSON.parse(readFileSync(new URL("trust-pin.json", sharedVectorRoot), "utf8"));
+const sharedArtifact = readFileSync(new URL("app.wasm", sharedVectorRoot));
 
 const hex = (bytes) => [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 const u32 = (number) => {
@@ -309,6 +315,27 @@ test("browser verifier authenticates JCS release hashes and Ed25519 signatures",
   const tampered = structuredClone(signed);
   tampered.payload.app.name = "Changed after signing";
   await assert.rejects(verifySignedRelease(tampered, trustedPublisher, trustedPin), /digest does not match/);
+});
+
+test("shared Rust/browser release vector authenticates the pin, JCS signature, and artifact", async () => {
+  const trustedPin = { appId: sharedTrustPin.app_id, keyId: sharedTrustPin.key_id };
+  assert.deepEqual(await verifySignedRelease(sharedRelease, sharedPublisher, trustedPin), {
+    appId: sharedTrustPin.app_id,
+    artifactPath: "app.wasm",
+    networkOrigins: [],
+  });
+  await verifyArtifactCommitment(sharedRelease, sharedArtifact);
+
+  const tamperedRelease = structuredClone(sharedRelease);
+  tamperedRelease.payload.app.name += " altered";
+  await assert.rejects(verifySignedRelease(tamperedRelease, sharedPublisher, trustedPin), /digest does not match/);
+
+  const tamperedArtifact = Buffer.from(sharedArtifact);
+  tamperedArtifact[7] ^= 1;
+  await assert.rejects(verifyArtifactCommitment(sharedRelease, tamperedArtifact), /artifact digest/);
+
+  const wrongPin = { ...trustedPin, appId: "test.someone-else" };
+  assert.throws(() => validateRelease(sharedRelease, sharedPublisher, wrongPin), /pin/);
 });
 
 test("signed release origins constrain launch location while legacy releases remain compatible", () => {

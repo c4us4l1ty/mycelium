@@ -369,11 +369,19 @@ async function verifyAndLoad(originText, pin, signal, beforeArtifact = () => und
     throw new Error("artifact URL escaped the selected release origin");
   }
   const artifact = await fetchBytes(artifactUrl, MAX_WASM_BYTES, "Wasm artifact", signal);
-  if (artifact.byteLength !== release.payload.artifact.size) throw new Error("artifact size does not match signed descriptor");
+  await verifyArtifactCommitment(release, artifact);
+  return { release, artifact, networkOrigins, launchAuthorization };
+}
+
+export async function verifyArtifactCommitment(release, artifact) {
+  if (artifact.byteLength !== release.payload.artifact.size) {
+    throw new Error("artifact size does not match signed descriptor");
+  }
   const artifactHash = new Uint8Array(await crypto.subtle.digest("SHA-256", artifact));
   const artifactHashHex = [...artifactHash].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  if (artifactHashHex !== release.payload.artifact.sha256) throw new Error("artifact digest does not match signed descriptor");
-  return { release, artifact, networkOrigins, launchAuthorization };
+  if (artifactHashHex !== release.payload.artifact.sha256) {
+    throw new Error("artifact digest does not match signed descriptor");
+  }
 }
 
 export function sectionHasStartSection(wasm) {
