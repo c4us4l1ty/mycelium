@@ -381,7 +381,7 @@ mod tests {
     fn catalog_rejects_corrupt_records_and_mismatched_app_keys() {
         let backend = MemoryBackend::default();
         let catalog = NativeCatalog::new(backend.clone());
-        *backend.0.lock().unwrap().0 = Some("not json".into());
+        backend.0.lock().unwrap().0 = Some("not json".into());
         assert!(matches!(
             catalog.list(),
             Err(CatalogError::InvalidCatalog(_))
