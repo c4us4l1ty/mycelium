@@ -18,6 +18,12 @@ button:disabled { opacity: .55; cursor: wait; }
 #status[data-kind="error"] { color: #a32929; }
 #status[data-kind="success"] { color: #176645; }
 #app { margin-top: 1.5rem; }
+#shortcuts { display: grid; gap: 1rem; margin-top: 1rem; }
+#shortcuts article { padding: 1rem; border: 1px solid #d9e1eb; border-radius: .8rem; background: white; }
+#shortcuts h2 { margin: 0 0 .5rem; }
+#shortcuts p { color: #536276; overflow-wrap: anywhere; }
+#shortcuts .row { align-items: center; }
+.launcher-open { display: inline-flex; align-items: center; border-radius: .55rem; padding: .7rem 1rem; background: #2455a4; color: white; font-weight: 700; text-decoration: none; }
 #app-title { margin-top: 0; }
 #app-ui { display: grid; gap: .8rem; }
 #app-ui p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -4,7 +4,7 @@ This is an early website/subdomain launch path for releases built by Mycelium. I
 
 ## Serve and launch
 
-Serve this directory over HTTPS (or `http://localhost` during local development). A release origin must expose `release.json`, `publisher.public.json`, and the signed artifact path. It may be on another origin only if that server allows CORS GET requests from the host page's origin; redirects are rejected. The release origin is never treated as a trust anchor.
+Serve this directory over HTTPS (or `http://localhost` during local development). Open `launcher.html` to search and save user-chosen shortcuts to developer origins; opening a shortcut goes to `index.html` and still requires an independently trusted key fingerprint before launch. The shortcut list is local browser convenience data, not trusted publisher state or an app catalog. A release origin must expose `release.json`, `publisher.public.json`, and the signed artifact path. It may be on another origin only if that server allows CORS GET requests from the host page's origin; redirects are rejected. The release origin is never treated as a trust anchor.
 
 Open `index.html` and supply:
 

@@ -10,6 +10,7 @@ import {
   validateUi,
   verifySignedRelease,
 } from "./host.js";
+import { normalizeReleaseOrigin, validateShortcut } from "./launcher.js";
 
 const pin = { appId: "studio.demo", keyId: "a".repeat(64) };
 const publisher = {
@@ -89,6 +90,17 @@ function guestWithHostOutputs() {
     ...wasmSection(10, code), ...wasmSection(11, dataSection),
   ]);
 }
+
+test("launcher shortcuts normalize HTTPS origins without becoming trust state", () => {
+  assert.deepEqual(validateShortcut({ name: " Demo ", appId: "studio.demo", origin: "https://publisher.example/apps/demo" }), {
+    appId: "studio.demo",
+    name: "Demo",
+    origin: "https://publisher.example/apps/demo/",
+  });
+  assert.throws(() => normalizeReleaseOrigin("http://publisher.example/apps/demo/"), /HTTPS/);
+  assert.throws(() => normalizeReleaseOrigin("https://user:secret@publisher.example/apps/demo/"), /HTTPS/);
+  assert.throws(() => validateShortcut({ name: "Demo", appId: "demo", origin: "https://publisher.example/" }), /app ID/);
+});
 
 test("canonical JSON sorts object keys and preserves array order", () => {
   assert.equal(canonicalJson({ z: 1, a: { y: true, b: "x" }, list: [2, 1] }),

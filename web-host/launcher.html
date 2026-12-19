@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mycelium launcher — experimental</title>
+  <link rel="stylesheet" href="host.css">
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">MYCELIUM · EXPERIMENTAL LAUNCHER</p>
+      <h1>Your shortcuts, your origins</h1>
+      <p>Save links to releases published by developers. Shortcuts do not install or cache apps; code is fetched when opened.</p>
+    </header>
+    <form id="add-form">
+      <label>Shortcut name
+        <input id="shortcut-name" type="text" maxlength="120" required placeholder="Demo app">
+      </label>
+      <label>App ID
+        <input id="shortcut-app-id" type="text" maxlength="128" required spellcheck="false" placeholder="studio.demo">
+      </label>
+      <label>Publisher release directory
+        <input id="shortcut-origin" type="url" required placeholder="https://publisher.example/apps/demo/">
+      </label>
+      <button type="submit">Save shortcut</button>
+    </form>
+    <section id="launcher-status" role="status" aria-live="polite"></section>
+    <section aria-label="Saved shortcuts">
+      <label>Search shortcuts
+        <input id="search" type="search" placeholder="Filter by name or app ID">
+      </label>
+      <div id="shortcuts"></div>
+      <p id="empty">No shortcuts saved yet.</p>
+    </section>
+    <footer>Shortcuts are stored in this browser's local storage and are editable by same-origin code. They are convenience links, not trusted publisher state. Before launch, enter an app ID and publisher key fingerprint obtained independently of the release origin. This launcher is experimental and does not provide discovery across publishers.</footer>
+  </main>
+  <script type="module" src="launcher.js"></script>
+</body>
+</html>
