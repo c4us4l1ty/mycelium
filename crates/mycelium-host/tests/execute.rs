@@ -102,6 +102,25 @@ fn nonzero_start_status_is_failure() {
 }
 
 #[test]
+fn rust_sdk_guest_fixture_runs_in_the_reference_host() {
+    let Some(path) = std::env::var_os("MYCELIUM_RUST_FIXTURE_WASM") else {
+        eprintln!("skipping compiled Rust guest conformance fixture: CI build path is not set");
+        return;
+    };
+    let wasm = std::fs::read(path).expect("read compiled Rust guest fixture");
+    let (release, key) = signed(&wasm);
+    let output = execute_release(&release, &key, &wasm).expect("execute compiled Rust guest");
+    assert_eq!(output.status, 0);
+    assert_eq!(output.logs, vec!["Rust guest fixture started".to_string()]);
+    assert_eq!(
+        output.ui.as_deref(),
+        Some(
+            r#"{"abi":"mycelium.ui.v0","title":"Rust SDK fixture","elements":[{"type":"text","text":"Runs through Mycelium ABI v0"}]}"#
+        )
+    );
+}
+
+#[test]
 fn zero_start_status_succeeds() {
     let out = run(STATUS0).expect("status 0 must run");
     assert_eq!(out.status, 0);

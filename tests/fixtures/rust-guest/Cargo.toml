@@ -1,0 +1,13 @@
+[package]
+name = "mycelium-rust-guest-fixture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mycelium-sdk = { path = "../../../sdk/rust" }
