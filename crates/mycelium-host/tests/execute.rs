@@ -377,6 +377,32 @@ fn pinned_session_rejects_wrong_app_pin_before_execution() {
     assert!(matches!(err, ExecutionError::Release(_)), "{err:?}");
 }
 
+#[test]
+fn pinned_session_rejects_tampered_artifact_before_module_parsing() {
+    let (release, key) = signed(STATUS0);
+    let pin = pin_for(&release, &key);
+    let mut tampered = STATUS0.to_vec();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+
+    let err = start_pinned_session(&release, &pin, &key, &tampered)
+        .err()
+        .expect("tampered artifact rejected");
+    assert!(matches!(err, ExecutionError::Release(_)), "{err:?}");
+}
+
+#[test]
+fn pinned_session_rejects_signed_invalid_wasm_module() {
+    let invalid_wasm = b"not a WebAssembly module";
+    let (release, key) = signed(invalid_wasm);
+    let pin = pin_for(&release, &key);
+
+    let err = start_pinned_session(&release, &pin, &key, invalid_wasm)
+        .err()
+        .expect("invalid module rejected");
+    assert!(matches!(err, ExecutionError::InvalidModule(_)), "{err:?}");
+}
+
 // ---------------------------------------------------------------------------
 // Event delivery
 // ---------------------------------------------------------------------------
