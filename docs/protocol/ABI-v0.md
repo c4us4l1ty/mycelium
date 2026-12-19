@@ -74,3 +74,9 @@ A release may declare capabilities, but declaration is only a request. The host 
 ## Resource and failure behavior
 
 Hosts must impose limits on module size, memory, UI/frame sizes, event rates, execution fuel/time, and logs. The core proposes initial payload ceilings of 32 KiB for UI JSON, 16 KiB for event JSON, 8 KiB per log message, and 48 UI elements; hosts may set lower profile-specific limits. These values are policy constants, not yet proven runtime guarantees. Invalid pointers, malformed JSON, unsupported imports, or exhausted limits should produce a guest failure state without corrupting the host. Fuel alone is not a wall-clock deadline. These are design requirements; they become security claims only after the implementation and tests establish their actual behavior.
+
+## Initial Rust executor implementation boundary
+
+The current `mycelium-host` crate provides a Wasmi executor for this ABI profile. It verifies the release signature and artifact against a caller-supplied publisher key, checks module shape and host imports/guest exports, applies execution limits, and validates bounded guest output. It returns UI JSON and frame bytes as **untrusted data**; it is not a renderer or complete user-facing host. The caller must independently bind the release to the app's trusted pin and enforce protected key-transition and rollback state before invoking the executor. The default event count is per execution call, not a session-wide rate limit; callers must enforce any longer-lived rate policy themselves. Table element limits apply per table, not as one aggregate cap across all tables.
+
+This implementation is an initial reference slice, not a production-security claim. In particular, coverage gaps and host integration, UI rendering, discovery, transport, capabilities, and protected trust-state policy remain separate work.
