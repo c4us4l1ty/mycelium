@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "test": "node --test host.test.js",
-    "test:e2e": "node --test e2e.test.js"
+    "test:e2e": "node --test e2e.test.js",
+    "check:deployment": "node check-deployment.js"
   },
   "devDependencies": {
     "playwright": "^1.66.1"

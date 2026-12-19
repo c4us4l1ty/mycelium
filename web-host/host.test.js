@@ -14,6 +14,7 @@ import {
   verifySignedRelease,
 } from "./host.js";
 import { normalizeReleaseOrigin, validateShortcut } from "./launcher.js";
+import { checkDeployment, inspectDeploymentResponse } from "./check-deployment.js";
 
 const pin = { appId: "studio.demo", keyId: "a".repeat(64) };
 const publisher = {
@@ -178,6 +179,52 @@ function guestWithHostOutputs(startupStatus = 0) {
   ]);
 }
 
+test("deployment smoke check enforces exact origin and security-header policy", async () => {
+  const baseUrl = "https://runtime.example.com/web-host/";
+  const options = {
+    connectOrigins: ["https://publisher.example", "https://api.example"],
+    frameAncestors: ["https://www.example.com"],
+  };
+  const responseFor = (url, overrides = {}) => new Response("", {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; connect-src 'self' https://publisher.example https://api.example; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors https://www.example.com; form-action 'self'",
+      "Origin-Agent-Cluster": "?1",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Permissions-Policy": "camera=(), microphone=(), geolocation=(), usb=(), payment=()",
+      ...overrides,
+    },
+  });
+  const good = responseFor();
+  assert.deepEqual(inspectDeploymentResponse(`${baseUrl}index.html`, good, "text/html", options), []);
+  assert.match(inspectDeploymentResponse(`${baseUrl}index.html`, responseFor(undefined, {
+    "Content-Security-Policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; connect-src *; object-src 'none'; base-uri 'none'; frame-ancestors *; form-action 'self'",
+  }), "text/html", options).join(" "), /connect-src must be exactly.*frame-ancestors must exactly/);
+  assert.match(inspectDeploymentResponse(`${baseUrl}index.html`, responseFor(undefined, {
+    "Origin-Agent-Cluster": "?0",
+  }), "text/html", options).join(" "), /Origin-Agent-Cluster/);
+  assert.match(inspectDeploymentResponse(`${baseUrl}index.html`, responseFor(undefined, {
+    "Content-Security-Policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; script-src-elem *; style-src 'self'; worker-src 'self'; connect-src 'self' https://publisher.example https://api.example; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors https://www.example.com; form-action 'self'",
+  }), "text/html", options).join(" "), /script-src-elem is outside/);
+
+  const requests = [];
+  const report = await checkDeployment(baseUrl, options, async (url, init) => {
+    requests.push([url, init]);
+    const file = new URL(url).pathname.split("/").pop();
+    const types = { "index.html": "text/html", "launcher.html": "text/html", "host.js": "text/javascript", "worker.js": "text/javascript", "launcher.js": "text/javascript", "host.css": "text/css" };
+    return responseFor(url, { "Content-Type": types[file] });
+  });
+  assert.equal(report.checked.length, 6);
+  assert.ok(requests.every(([, init]) => init.redirect === "manual" && init.cache === "no-store"));
+  await assert.rejects(checkDeployment("http://runtime.example.com/web-host/", options), /must be HTTPS/);
+  assert.match(inspectDeploymentResponse("https://runtime.example.com/index.html", responseFor(), "text/html", {
+    ...options,
+    frameAncestors: ["https://attacker.example"],
+  }).join(" "), /frame-ancestors must exactly match/);
+});
+
 test("launcher shortcuts normalize HTTPS origins without becoming trust state", () => {
   assert.deepEqual(validateShortcut({ name: " Demo ", appId: "studio.demo", origin: "https://publisher.example/apps/demo" }), {
     appId: "studio.demo",
@@ -227,6 +274,12 @@ test("release must match the independently supplied app and key pin", () => {
   });
   assert.throws(() => validateRelease(release, publisher, { ...pin, appId: "studio.other" }), /pin/);
   assert.throws(() => validateRelease(release, publisher, { ...pin, keyId: "f".repeat(64) }), /pin/);
+  const atLimitArtifact = structuredClone(release);
+  atLimitArtifact.payload.artifact.size = 64 * 1024 * 1024;
+  assert.doesNotThrow(() => validateRelease(atLimitArtifact, publisher, pin));
+  const oversizedArtifact = structuredClone(release);
+  oversizedArtifact.payload.artifact.size = 64 * 1024 * 1024 + 1;
+  assert.throws(() => validateRelease(oversizedArtifact, publisher, pin), /size limit/);
 });
 
 test("browser verifier authenticates JCS release hashes and Ed25519 signatures", async () => {

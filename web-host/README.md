@@ -38,9 +38,20 @@ Permissions-Policy: camera=(), microphone=(), geolocation=(), usb=(), payment=()
 
 `'wasm-unsafe-eval'` is needed by browsers that enforce CSP on WebAssembly compilation; omit unused origins, never use `*`, and keep the host/runtime on a distinct origin from the publisher's page. `Origin-Agent-Cluster: ?1` requests an origin-keyed agent cluster in supporting browsers; it is defense-in-depth, not a process-isolation or sandbox guarantee. The publisher page should separately allow only the host origin in its `frame-src` policy. The supplied iframe's sandbox deliberately has no top-navigation or popup permissions. Test the exact headers, browser versions, and CDN behavior before deployment; the test fixture covers only its Chromium/CSP setup. A visible **Cancel transfer** action aborts an in-progress release fetch; the worker is not created until descriptor, key, and complete artifact verification succeed. Offline starts and interrupted transfers fail closed.
 
+Before a deployment review, run the header smoke checker against the actual public host URL, naming the exact embedding site and only the external release/API origins that the host needs:
+
+```sh
+node web-host/check-deployment.js https://runtime.example.com/web-host/ \
+  --frame-ancestor https://www.publisher.example \
+  --connect-origin https://releases.publisher.example \
+  --connect-origin https://api.example
+```
+
+The checker fetches the six static host files without following redirects, checks HTTPS/status/MIME, and requires the narrow CSP and response-header policy shown above. It fails if the frame-ancestor or connect-src allowlists differ from the supplied exact origins. This is a deployment configuration smoke check—not proof of domain ownership, an audit, a browser matrix, or evidence that the selected app release and production backend work; those still need separate live end-to-end verification.
+
 ## What it checks and runs
 
-- Bounds release/key/artifact responses; refuses redirects and non-HTTPS release origins.
+- Caps release descriptors at 1 MiB, publisher keys at 16 KiB, and Wasm artifacts at 64 MiB; refuses redirects and non-HTTPS release origins.
 - Rejects duplicate JSON object keys, unknown release fields, unsafe artifact paths, and unsupported targets. It supports only the browser-profile `network_egress` capability; local storage and unknown capabilities are denied.
 - Checks an independently supplied `(app_id, key_id)` pin, hashes the public key and artifact, and verifies the canonical release payload with WebCrypto Ed25519 before guest compilation.
 - Rejects Wasm start sections and unknown imports/exports. Runs the guest in a dedicated Web Worker; buffers startup output and requested egress until the host persists its best-effort version floor and activates a successful startup. Applies a 5-second per-call termination timer and bounded log/UI/frame output.
