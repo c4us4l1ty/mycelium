@@ -181,23 +181,40 @@ fn cpp_framebuffer_guest_moves_in_response_to_host_events() {
 }
 
 #[test]
-fn c_sdk_guest_fixture_runs_through_the_reference_host() {
+fn c_sdk_framebuffer_fixture_runs_and_moves_through_the_reference_host() {
     let Some(path) = std::env::var_os("MYCELIUM_C_FIXTURE_WASM") else {
-        eprintln!("skipping compiled C guest conformance fixture: CI build path is not set");
+        eprintln!("skipping compiled C framebuffer conformance fixture: CI build path is not set");
         return;
     };
     let wasm = std::fs::read(path).expect("read compiled C guest fixture");
     let (release, key) = signed(&wasm);
-    let output = execute_release(&release, &key, &wasm).expect("execute compiled C guest");
-    assert_eq!(output.status, 0);
-    assert_eq!(output.logs, vec!["C guest fixture started".to_string()]);
+    let startup = execute_release(&release, &key, &wasm).expect("execute compiled C guest");
+    assert_eq!(startup.status, 0);
+    assert_eq!(startup.logs, vec!["C framebuffer fixture started".to_string()]);
     assert_eq!(
-        output.ui.as_deref(),
+        startup.ui.as_deref(),
         Some(
-            r#"{"abi":"mycelium.ui.v0","title":"C SDK fixture","elements":[{"type":"text","text":"Runs through Mycelium ABI v0"}]}"#
+            r#"{"abi":"mycelium.ui.v0","title":"C framebuffer fixture","elements":[{"type":"text","text":"Move the pixel with a move-right event"},{"type":"button","id":"move-right","label":"Move right"}]}"#
         )
     );
-    assert!(output.frame.is_none());
+    let initial = startup.frame.expect("C fixture submits its initial frame");
+    assert_eq!((initial.width, initial.height, initial.stride), (8, 8, 32));
+    let initial_pixel = (4 * 8 + 3) * 4;
+    assert_eq!(&initial.rgba[initial_pixel..initial_pixel + 4], &[24, 128, 220, 255]);
+
+    let event = r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"move-right"}"#;
+    let moved = execute_release_with_events(
+        &release,
+        &key,
+        &wasm,
+        ExecutionLimits::default(),
+        &[event],
+    )
+    .expect("deliver move-right event to C framebuffer guest");
+    let frame = moved.frame.expect("C event handler submits updated frame");
+    let moved_pixel = (4 * 8 + 4) * 4;
+    assert_eq!(&frame.rgba[moved_pixel..moved_pixel + 4], &[24, 128, 220, 255]);
+    assert_eq!(&frame.rgba[initial_pixel..initial_pixel + 4], &[0, 0, 0, 255]);
 }
 
 #[test]

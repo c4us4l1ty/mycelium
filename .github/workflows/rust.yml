@@ -85,9 +85,13 @@ jobs:
           rust_fixture="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"
           test -n "$rust_fixture"
           echo "MYCELIUM_RUST_FIXTURE_WASM=$(realpath "$rust_fixture")" >> "$GITHUB_ENV"
-      - name: Build C++ framebuffer fixture for the browser host
+      - name: Build C and C++ framebuffer fixtures for the browser host
         run: |
           mkdir -p target/wasm-fixtures
+          clang --target=wasm32-unknown-unknown -std=c11 -nostdlib \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
+            -Isdk/c/include tests/fixtures/c-guest/guest.c \
+            -o target/wasm-fixtures/mycelium_c_guest.wasm
           clang++ --target=wasm32-unknown-unknown -std=c++17 -nostdlib -fno-exceptions -fno-rtti \
             -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
             -Isdk/c/include tests/fixtures/cpp-guest/guest.cpp \
@@ -103,6 +107,7 @@ jobs:
         working-directory: web-host
         env:
           MYCELIUM_BIN_PATH: ${{ github.workspace }}/target/debug/mycelium
+          MYCELIUM_C_FIXTURE_WASM: ${{ github.workspace }}/target/wasm-fixtures/mycelium_c_guest.wasm
           MYCELIUM_CPP_FIXTURE_WASM: ${{ github.workspace }}/target/wasm-fixtures/mycelium_cpp_guest.wasm
         run: |
           set +e

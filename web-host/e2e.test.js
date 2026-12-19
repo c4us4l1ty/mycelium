@@ -584,6 +584,32 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       console.log("Phase 2 C++ browser record: signed C++ framebuffer guest started in Chromium and moved its pixel through a host button event.");
     }
 
+    if (process.env.MYCELIUM_C_FIXTURE_WASM) {
+      const cArtifact = readFileSync(process.env.MYCELIUM_C_FIXTURE_WASM);
+      publishNextArtifact(cArtifact);
+      publishNextRelease("0.5.0");
+      const cPage = await context.newPage();
+      await cPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+      await cPage.locator("#key-id").fill(keyId);
+      await cPage.locator("#launch").click();
+      await cPage.locator("#network-consent").waitFor({ state: "visible" });
+      await cPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
+      await cPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.5.0"));
+      await cPage.locator("#app-frame").waitFor({ state: "visible" });
+      const canvasPixel = (x, y) => cPage.locator("#app-frame").evaluate((canvas, point) =>
+        Array.from(canvas.getContext("2d").getImageData(point.x, point.y, 1, 1).data), { x, y });
+      assert.deepEqual(await canvasPixel(3, 4), [24, 128, 220, 255], "C game must render its initial pixel in Chromium");
+      await cPage.locator("#app-ui").getByRole("button", { name: "Move right" }).click();
+      await cPage.waitForFunction(() => {
+        const canvas = document.querySelector("#app-frame");
+        return canvas && !canvas.hidden &&
+          Array.from(canvas.getContext("2d").getImageData(4, 4, 1, 1).data).join(",") === "24,128,220,255";
+      });
+      assert.deepEqual(await canvasPixel(3, 4), [0, 0, 0, 255], "C event must clear the previous pixel");
+      assert.equal(backendRequests.length, 3, "the C framebuffer fixture has no network import or backend traffic");
+      console.log("Phase 2 C browser record: signed C framebuffer guest started in Chromium and moved its pixel through a host button event.");
+    }
+
     if (process.env.MYCELIUM_RUST_FIXTURE_WASM) {
       const rustArtifact = readFileSync(process.env.MYCELIUM_RUST_FIXTURE_WASM);
       publishNextArtifact(rustArtifact);
