@@ -33,8 +33,8 @@ Import module name: `mycelium_host_v0`. Imports must match the listed function s
 | Import | Signature | Meaning |
 | --- | --- | --- |
 | `log` | `(ptr: i32, len: i32) -> ()` | Send bounded UTF-8 diagnostic text to host logs. No secrets should be logged. |
-| `ui_submit` | `(ptr: i32, len: i32) -> ()` | Submit a bounded UTF-8 JSON view description. The host parses it and renders trusted native/web UI; it never interprets guest text as HTML. |
-| `frame_submit` | `(ptr: i32, width: i32, height: i32, stride: i32) -> ()` | Submit a top-left-origin RGBA8 frame. The host validates dimensions, stride, byte range, and resource budgets before display. |
+| `ui_submit` | `(ptr: i32, len: i32) -> ()` | Submit a bounded UTF-8 JSON view description. A presentation host must parse it and construct trusted native/web UI without interpreting guest text as HTML. The current `mycelium-host` executor validates and returns the JSON as untrusted data; it does not render UI. |
+| `frame_submit` | `(ptr: i32, width: i32, height: i32, stride: i32) -> ()` | Submit a top-left-origin RGBA8 frame. The executor validates dimensions, stride, guest-memory range, and byte budgets, then returns raw untrusted pixels; a presentation host must apply its own safe display policy. |
 
 A host may implement only a subset and must reject modules that import unavailable functions. UI and frame output are alternative presentation modes; a guest must not assume both are available unless the target profile declares them.
 
