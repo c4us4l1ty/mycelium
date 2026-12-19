@@ -1,0 +1,75 @@
+# Completion roadmap: Phases 1–3
+
+**Status snapshot: 2026-12-18.** This is a sequenced completion plan, not a claim that any phase is complete. The detailed scope and security gates remain in [`ROADMAP.md`](../ROADMAP.md); this document turns them into ordered work packages and observable exit evidence. A green CI run proves only the cases exercised by that run.
+
+## Current baseline
+
+- **Phase 1 — portable core: substantial prototype, exit gate not yet established.** The repository has ABI v0, signed release verification, trust pins/transitions and optional rollback state, a Wasmi host with fuel/resource limits, Rust/C/C++ fixtures, and browser/native tests. Remaining proof includes matching cross-language conformance vectors, the required C/C++ framebuffer/game path in the same native host, reproducibility evidence, deeper hostile-input fuzzing, and an audited capability/rollback/recovery policy. Native network and persistent storage are deliberately unsupported today.
+- **Phase 2 — multiple manifestations: partial.** A browser worker/host and Chromium E2E exist; PDF/media is intentionally not an execution target. The required C/C++ game running in both native and browser hosts, a tested host/capability matrix, and a PDF-safe compatibility/receipt decision still need explicit evidence. Chromium-only prototype evidence is not a supported-browser matrix.
+- **Phase 3 — publishing and app-store-optional launch: prototype demonstrated in CI, not production-accepted.** The CLI stages local publishing output; direct HTTPS launch, the browser launcher/embed path, optional HTTPS discovery, and an OS-credential-store-backed native CLI catalog exist. There is no hosted public index, peer transport, mirror/relay failover, persistent/offline policy, or live developer-controlled deployment evidence. The catalog is a shortcut, not publisher trust or hardware rollback protection.
+
+## Ordered work packages
+
+### WP0 — Freeze the first release contract
+
+Before expanding features, record decisions in the protocol docs:
+
+1. **Supported v1 scope:** native and browser hosts; Rust plus one real C/C++ toolchain path; the exact ABI/runtime versions. Do not claim arbitrary source portability.
+2. **PDF policy:** static, inert receipt/handoff only. Decide whether to build a receipt emitter; if yes, test that it contains no guest code, script, active action, or executable polyglot. If no emitter is shipped, publish the same compatibility report as documentation and explicitly state that PDF is unsupported as an execution target.
+3. **Trust and release semantics:** canonical signed fields, key roles and recovery, version/rollback behavior, capability-diff behavior, and which source is authoritative. Keep chain authority for its later phase; do not let discovery, a DHT, or a peer become a trust anchor.
+4. **Test scope:** enumerate supported OS/browser/compiler/runtime versions and their CI owners. Unknown combinations must be labeled untested, not implicitly supported.
+
+**Gate:** protocol decisions are reviewed and represented by tests/vectors before dependent transports or host UX expand.
+
+### WP1 — Close Phase 1: one portable, verifiable core
+
+1. Add shared release/ABI conformance vectors consumed by Rust, C/C++, native, and browser implementations. Include valid, malformed, unknown-critical-field, oversized, duplicate-field, signature, digest, and capability-diff cases.
+2. Complete the C/C++ framebuffer/game fixture and run the same signed fixture through the native host; document compiler flags and host ABI adapter requirements.
+3. Test trust behavior end-to-end: wrong app/key, unauthorized transition, revoked key/release, downgrade, corrupt or restored state, recovery, and failure before guest startup. Clarify that OS credential-store state is not a hardware monotonic counter.
+4. Verify the guest boundary: no undeclared/ambient imports; unsupported network, storage, sensors, and identity fail closed; bounded memory/table/fuel/host-call/output behavior is tested under exhaustion.
+5. Add sustained coverage-guided fuzzing for package/manifest and native Wasm parser/host boundaries, retaining the current deterministic regression seeds. Add minimized regression cases for every discovered issue.
+6. Establish reproducibility evidence for the same pinned build inputs (or state precisely why a target cannot be reproducible), plus dependency/advisory/license review.
+
+**Phase 1 exit evidence:** CI builds and runs the same Rust and C/C++ fixtures; tampering, malformed/oversized inputs, trust failures, missing capabilities, and resource exhaustion fail closed; reproducibility results and limitations are recorded.
+
+### WP2 — Close Phase 2: demonstrate distinct hosts honestly
+
+1. Run a C/C++ game fixture in both native and browser hosts using the declared ABI, and a Rust app fixture through the browser host. Compare defined behavior vectors rather than claiming identical performance or APIs.
+2. Expand real-browser checks beyond Chromium for each proposed supported engine. Cover secure context, Worker/Wasm behavior, CSP/embedding, CORS, origin isolation, storage, consent, cancellation, and fail-closed behavior. Pin and report browser and toolchain versions.
+3. Exercise host-specific abuse cases, especially URL/DNS rebinding, IPv4/IPv6 loopback/private/link-local/metadata destinations, redirects, proxy settings, and permission denial wherever a host-mediated network path exists. Do not rely on a hostname preflight as a connection-time control.
+4. Publish native/browser/PDF capability and security matrices: supported, unsupported, and untested capabilities; limits; known differences; and exact runtime/browser/compiler versions. PDF rows must explicitly be inert-only.
+5. Produce a compatibility report that tells an app requiring code execution/network/GPS it cannot run in an inert PDF profile; test any receipt/handoff output as data, never code.
+
+**Phase 2 exit evidence:** the same C/C++ game fixture runs in native and browser hosts; a Rust browser fixture works; browser/toolchain combinations are listed and tested; PDF/media remains inert; matrices and unsupported cases are visible.
+
+### WP3 — Close the Phase 3 vertical slice on developer-controlled HTTPS
+
+1. Use a developer-owned sample origin and API, not only loopback test certificates. Publish the signed release to the developer's hosting, serve the web host, configure exact CSP/CORS/permissions headers, and run the deployment checker against the live URLs.
+2. Demonstrate one release from both user entry points: optional launcher/catalog and developer website/subdomain. Verify publisher identity through an independent pin, validate signed release metadata and artifact digest before execution, and confirm no per-app OS package installation.
+3. Record transferred bytes, cold-start time, cancellation/interruption, stale version, tamper, offline, and service outage behavior. Keep transient launch buffering separate from persistent cache. Do not fetch, cache, or seed unchosen apps.
+4. Keep publisher authority, discovery locators, transport sources, and artifact integrity separate. Index or peer responses may locate bytes; only the authorized signed release commitment determines which bytes may run.
+5. Obtain independent review of the exact deployment/runtime configuration and address findings before production claims. The repository cannot supply live-domain evidence or an independent review by itself; an operator/reviewer must provide these.
+
+**Phase 3 core exit evidence:** a developer-controlled HTTPS release launches via both entry paths in the declared hosts, with verified bytes, tested ordinary HTTPS capability behavior, and measured transfer/failure behavior. CI fixture evidence is necessary but does not substitute for this live acceptance.
+
+### WP4 — Complete Phase 3 distribution extensions without weakening trust
+
+Do this only after WP3's HTTPS path is stable:
+
+1. Select and review one peer transport and one optional discovery mechanism (Iroh and PKARR/Mainline remain candidates, not decisions). Specify identity, ticket/record expiry, relay behavior, privacy/IP disclosure, availability, abuse/rate limits, and revocation freshness first.
+2. Implement a peer artifact source as a byte transport only. Fetch publisher-signed metadata through an independently trusted path; require every downloaded artifact/chunk to match the signed size/hash/root before staging or running. Test unavailable, malicious, stale, partial, reordered, duplicated, and wrong-content peers.
+3. Add signed-origin mirror fallback with bounded retries/timeouts and no redirect-based origin escape. Never allow a failed mirror to weaken signature, pin, or content-integrity checks.
+4. Define explicit cache/offline policy: bounded storage, integrity revalidation, expiry/revocation handling, user-visible pin/retention controls, deletion semantics and limits, and no background download/seeding of unchosen apps. Test offline launch only for already verified, policy-eligible releases.
+5. Add publisher/index registration or document that discovery remains a user-supplied locator. A hosted public index is optional infrastructure, never the sole publishing path or trust root.
+
+**Phase 3 distribution exit evidence:** peer/mirror/cache behavior is separately tested and documented; exact bytes remain bound to publisher authority; privacy and failure modes are visible; consent and no-auto-seeding policy hold.
+
+## Release sequence and decision gates
+
+1. **First:** WP0, then WP1. Do not grow discovery or peer work while the shared app contract and trust/error behavior are ambiguous.
+2. **Second:** WP2, with native/browser fixtures and target matrix. Keep PDF inert.
+3. **Third:** WP3 live vertical slice. This is the product-defining Phase 3 gate; defer network novelty until it works.
+4. **Fourth:** WP4 distribution extensions. Select protocols only after privacy, trust, threat-model, and operational review.
+5. **Before public release:** independent protocol/runtime review, dependency and supply-chain review, vulnerability disclosure/takedown and revocation/recovery runbooks, and incident drills for the exact release candidate. Preserve explicit unsupported cases.
+
+A phase is not marked complete by feature count, a passing unit test, or a prototype CI run. Update `ROADMAP.md` only when the phase's evidence gate is met; otherwise retain `partial`/`in progress` and list the remaining blockers.

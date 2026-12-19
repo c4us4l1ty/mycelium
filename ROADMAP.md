@@ -1,6 +1,8 @@
 # Mycelium Roadmap
 
 > **Status:** Working roadmap for review. This is an execution plan, not a claim that any component is implemented. `Spore`, the ABI surface, and the exact ledger implementation remain provisional until tested.
+>
+> For the sequenced, evidence-based closeout plan for Phases 1–3, see [`docs/phase1-3-completion-roadmap.md`](docs/phase1-3-completion-roadmap.md).
 
 ## Guiding principle
 
