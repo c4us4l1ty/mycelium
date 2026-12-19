@@ -277,6 +277,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await page.locator("#launch").click();
     await page.locator("#network-consent").waitFor({ state: "visible" });
     await page.locator("#network-consent").getByRole("button", { name: "Cancel launch" }).click();
+    await waitUntil(async () => (await page.locator("#status").innerText()).includes("not granted"));
     assert.match(await page.locator("#status").innerText(), /not granted/);
     assert.equal(backendRequests.length, 0, "denied capability must make no backend request");
 
