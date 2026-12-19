@@ -33,8 +33,8 @@ Import module name: `mycelium_host_v0`. Imports must match the listed function s
 | Import | Signature | Meaning |
 | --- | --- | --- |
 | `log` | `(ptr: i32, len: i32) -> ()` | Send bounded UTF-8 diagnostic text to host logs. No secrets should be logged. |
-| `ui_submit` | `(ptr: i32, len: i32) -> ()` | Submit a bounded UTF-8 JSON view description. The host parses it and renders trusted native/web UI; it never interprets guest text as HTML. |
-| `frame_submit` | `(ptr: i32, width: i32, height: i32, stride: i32) -> ()` | Submit a top-left-origin RGBA8 frame. The host validates dimensions, stride, byte range, and resource budgets before display. |
+| `ui_submit` | `(ptr: i32, len: i32) -> ()` | Submit a bounded UTF-8 JSON view description. A presentation host must parse it and construct trusted native/web UI without interpreting guest text as HTML. The current `mycelium-host` executor validates and returns the JSON as untrusted data; it does not render UI. |
+| `frame_submit` | `(ptr: i32, width: i32, height: i32, stride: i32) -> ()` | Submit a top-left-origin RGBA8 frame. The executor validates dimensions, stride, guest-memory range, and byte budgets, then returns raw untrusted pixels; a presentation host must apply its own safe display policy. |
 
 A host may implement only a subset and must reject modules that import unavailable functions. UI and frame output are alternative presentation modes; a guest must not assume both are available unless the target profile declares them.
 
@@ -54,7 +54,7 @@ The initial view envelope is:
 }
 ```
 
-The schema is `schema/ui-v0.schema.json`. Omitted `input_type`, `disabled`, and `required` fields mean `text`, `false`, and `false`, respectively. The host treats all values as data, constructs controls through safe APIs, and keeps publisher identity, capability prompts, and recovery UI outside guest control. It rejects duplicate element IDs and treats all text as untrusted plain text, never HTML. A secure password/credential-entry widget, arbitrary URLs, and guest-controlled styling are not part of this initial UI profile; hosts must not present ordinary guest-defined input controls as secure secret-entry UI. The v0 host limits message size, element count, string length, and nesting; unsupported element types fail closed.
+The schema is `schema/ui-v0.schema.json`. Omitted `input_type`, `disabled`, and `required` fields mean `text`, `false`, and `false`, respectively. A presentation host must treat all values as data, construct controls through safe APIs, and keep publisher identity, capability prompts, and recovery UI outside guest control. The current executor validates and returns the document but does not implement those presentation responsibilities. It rejects duplicate element IDs and treats all text as untrusted plain text, never HTML. A secure password/credential-entry widget, arbitrary URLs, and guest-controlled styling are not part of this initial UI profile; hosts must not present ordinary guest-defined input controls as secure secret-entry UI. The v0 host limits message size, element count, string length, and nesting; unsupported element types fail closed.
 
 ## Host-to-guest events
 
@@ -73,4 +73,6 @@ A release may declare capabilities, but declaration is only a request. The host 
 
 ## Resource and failure behavior
 
-Hosts must impose limits on module size, memory, UI/frame sizes, event rates, execution fuel/time, and logs. The core proposes initial payload ceilings of 32 KiB for UI JSON, 16 KiB for event JSON, 8 KiB per log message, and 48 UI elements; hosts may set lower profile-specific limits. These values are policy constants, not yet proven runtime guarantees. Invalid pointers, malformed JSON, unsupported imports, or exhausted limits should produce a guest failure state without corrupting the host. Fuel alone is not a wall-clock deadline. These are design requirements; they become security claims only after the implementation and tests establish their actual behavior.
+Hosts must impose limits on module size, memory, UI/frame sizes, event rates, execution fuel/time, and logs. The core proposes initial payload ceilings of 32 KiB for UI JSON, 16 KiB for event JSON, 8 KiB per log message, and 48 UI elements; hosts may set lower profile-specific limits. These values are policy constants, not yet proven runtime guarantees. Invalid pointers, malformed JSON, unsupported imports, or exhausted limits should produce a guest failure state without corrupting the host.
+
+The current `mycelium-host` executor's configurable `ExecutionLimits::default()` uses 100,000,000 Wasm fuel units (not elapsed time), 64 MiB linear memory, at most 65,536 elements in any one table, frame dimensions up to 4096×4096 with a 4 MiB `stride * height` cap, 10,000 log entries, and 64 events per execution. UI, event, and log payload byte ceilings and the UI element cap come from the constants above. These are executor defaults, not a presentation host's total resource or rate limits: in particular, the event count is per execution, fuel does not meter host-side JSON work or impose a wall-clock deadline, and hosts remain responsible for request/session rate limits. The executor validates and returns UI JSON and frame bytes as untrusted data; it does not render either. These implementation facts are not a production-security claim.

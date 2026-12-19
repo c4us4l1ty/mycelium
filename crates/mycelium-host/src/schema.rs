@@ -13,9 +13,20 @@
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use mycelium_core::{MAX_UI_ELEMENTS, MAX_UI_JSON_BYTES, MAX_EVENT_JSON_BYTES};
+
+/// Deserialize a present optional-schema field as its value type rather than
+/// `Option<T>`, so JSON `null` is rejected while an omitted field still uses
+/// the `#[serde(default)]` value of `None`.
+fn deserialize_non_null_optional<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
 
 /// Required `abi` value of a UI envelope (`ui-v0.schema.json`).
 pub(crate) const UI_ABI: &str = "mycelium.ui.v0";
@@ -47,13 +58,13 @@ pub(crate) enum UiElement {
         label: String,
         #[serde(default)]
         input_type: InputType,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_non_null_optional")]
         value: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_non_null_optional")]
         placeholder: Option<String>,
         #[serde(default)]
         required: bool,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_non_null_optional")]
         max_length: Option<u32>,
     },
 }
@@ -357,4 +368,28 @@ pub(crate) fn parse_and_validate_event(
     let event: GuestEvent =
         serde_json::from_str(json).map_err(|error| format!("event JSON: {error}"))?;
     validate_event(&event, controls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_and_validate_ui;
+
+    #[test]
+    fn omitted_optional_input_fields_are_accepted() {
+        let json = r#"{"abi":"mycelium.ui.v0","title":"T","elements":[{"type":"input","id":"email","label":"Email"}]}"#;
+        assert!(parse_and_validate_ui(json).is_ok());
+    }
+
+    #[test]
+    fn null_optional_input_fields_are_rejected() {
+        for field in ["value", "placeholder", "max_length"] {
+            let json = format!(
+                r#"{{"abi":"mycelium.ui.v0","title":"T","elements":[{{"type":"input","id":"email","label":"Email","{field}":null}}]}}"#
+            );
+            assert!(
+                parse_and_validate_ui(&json).is_err(),
+                "null {field} must not be treated as an omitted property"
+            );
+        }
+    }
 }

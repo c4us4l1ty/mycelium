@@ -20,7 +20,8 @@ pub struct ExecutionLimits {
     /// enforced while instantiating and growing memory).
     pub max_memory_bytes: usize,
 
-    /// Budget for total table elements in the store.
+    /// Maximum number of elements in any one table (the store also caps
+    /// the number of tables independently).
     pub max_table_elements: usize,
 
     /// Maximum accepted frame width in pixels.
