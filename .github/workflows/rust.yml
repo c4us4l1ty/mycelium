@@ -20,7 +20,17 @@ jobs:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
+      - name: Check Rust formatting
+        run: |
+          set +e
+          cargo fmt --all -- --check > /tmp/rustfmt.log 2>&1
+          result=$?
+          cat /tmp/rustfmt.log
+          if [ "$result" -ne 0 ]; then
+            details="$(cat /tmp/rustfmt.log | tr '\n' ' ' | cut -c1-4000)"
+            echo "::error title=Rust formatting diff::$details"
+            exit "$result"
+          fi
       - run: cargo rustc -p mycelium-rust-guest-fixture --target wasm32-unknown-unknown -- -C link-arg=--max-memory=67108864
       - name: Build C and C++ WebAssembly guest fixtures
         run: |
