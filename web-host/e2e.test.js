@@ -565,6 +565,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
 
     // A real HTTPS 302 toward a different origin must fail at Fetch redirect:error, without reaching the target.
     redirectEgress = true;
+    const redirectRequestStart = backendRequests.length;
     const redirectPage = await context.newPage();
     await redirectPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
     await redirectPage.locator("#key-id").fill(keyId);
@@ -572,8 +573,10 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     await redirectPage.locator("#network-consent").waitFor({ state: "visible" });
     await redirectPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
     await redirectPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo"));
-    await waitUntil(() => backendRequests.length === 4);
+    await waitUntil(() => backendRequests.length > redirectRequestStart);
     await new Promise((resolve) => setTimeout(resolve, 100));
+    assert(backendRequests.slice(redirectRequestStart).some((request) => request.url === "/login"),
+      "the browser must attempt the signed API origin before its redirect is rejected");
     assert.equal(publisherRequests.includes("/redirect-sink"), false,
       "redirect target must not receive a follow-up request from the guest network capability");
     redirectEgress = false;
