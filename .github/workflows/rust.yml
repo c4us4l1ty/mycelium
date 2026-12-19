@@ -22,12 +22,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo build -p mycelium-rust-guest-fixture --target wasm32-unknown-unknown
-      - name: Test workspace with compiled Rust guest fixture
+      - name: Build C++ WebAssembly guest fixture
         run: |
-          fixture_wasm="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"
-          test -n "$fixture_wasm"
-          fixture_wasm="$(realpath "$fixture_wasm")"
-          MYCELIUM_RUST_FIXTURE_WASM="$fixture_wasm" cargo test --workspace
+          mkdir -p target/wasm-fixtures
+          clang++ --target=wasm32-unknown-unknown -std=c++17 -nostdlib -fno-exceptions -fno-rtti \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--allow-undefined \
+            -Isdk/c/include tests/fixtures/cpp-guest/guest.cpp \
+            -o target/wasm-fixtures/mycelium_cpp_guest.wasm
+      - name: Test workspace with compiled Rust and C++ guest fixtures
+        run: |
+          rust_fixture="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"
+          test -n "$rust_fixture"
+          rust_fixture="$(realpath "$rust_fixture")"
+          cpp_fixture="$(realpath target/wasm-fixtures/mycelium_cpp_guest.wasm)"
+          MYCELIUM_RUST_FIXTURE_WASM="$rust_fixture" MYCELIUM_CPP_FIXTURE_WASM="$cpp_fixture" cargo test --workspace
       - run: cargo build -p mycelium-sdk --target wasm32-unknown-unknown
       - run: cargo clippy --workspace --all-targets
       - name: Check C and C++ guest header helpers
@@ -56,11 +64,17 @@ jobs:
       - name: Test workspace on declared MSRV
         run: |
           cargo build -p mycelium-rust-guest-fixture --target wasm32-unknown-unknown
-          fixture_wasm="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"
-          test -n "$fixture_wasm"
-          fixture_wasm="$(realpath "$fixture_wasm")"
+          mkdir -p target/wasm-fixtures
+          clang++ --target=wasm32-unknown-unknown -std=c++17 -nostdlib -fno-exceptions -fno-rtti \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--allow-undefined \
+            -Isdk/c/include tests/fixtures/cpp-guest/guest.cpp \
+            -o target/wasm-fixtures/mycelium_cpp_guest.wasm
+          rust_fixture="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"
+          test -n "$rust_fixture"
+          rust_fixture="$(realpath "$rust_fixture")"
+          cpp_fixture="$(realpath target/wasm-fixtures/mycelium_cpp_guest.wasm)"
           set +e
-          MYCELIUM_RUST_FIXTURE_WASM="$fixture_wasm" cargo test --workspace > /tmp/msrv-test.log 2>&1
+          MYCELIUM_RUST_FIXTURE_WASM="$rust_fixture" MYCELIUM_CPP_FIXTURE_WASM="$cpp_fixture" cargo test --workspace > /tmp/msrv-test.log 2>&1
           status=$?
           cat /tmp/msrv-test.log
           if [ "$status" -ne 0 ]; then
