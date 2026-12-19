@@ -66,7 +66,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - run: npm ci --prefix web-host
       - run: npm test --prefix web-host
+
+  browser-e2e:
+    name: Real Chromium launch and HTTPS capability E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: web-host
+      - run: npx playwright install --with-deps chromium
+        working-directory: web-host
+      - run: npm run test:e2e
+        working-directory: web-host
 
   msrv:
     name: Minimum supported Rust (1.88)

@@ -42,6 +42,10 @@ The browser host supports a narrowly scoped experimental HTTPS request capabilit
 
 ```sh
 npm test --prefix web-host
+cd web-host
+npm ci
+npx playwright install chromium
+npm run test:e2e
 ```
 
-The Node tests cover canonicalization, Ed25519 signatures, guest Worker execution, ABI imports/exports, memory limits, and UI validation. CI also feeds the compiled Rust SDK fixture through the browser Worker profile with a 64 MiB Wasm memory maximum. These are not real-browser integration, cross-origin, or security tests; those remain required before this host can satisfy the roadmap's Phase 3 exit gate.
+The Node tests cover canonicalization, Ed25519 signatures, guest Worker execution, ABI imports/exports, memory limits, UI validation, and scoped network failure/denial behavior. The Playwright test launches a real Chromium instance against self-signed test-only HTTPS origins, verifies a signed test fixture through both launcher and cross-origin iframe flows, exercises CORS-backed JSON login and capability denial, checks that ambient cookies are omitted, counts cold transfer bytes, and verifies an HTTP outage fails closed. CI also feeds the compiled Rust SDK fixture through the browser Worker profile with a 64 MiB Wasm memory maximum. This is conformance evidence for that test fixture and Chromium configuration only—not production-browser certification or a security review.

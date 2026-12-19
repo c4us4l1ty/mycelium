@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test host.test.js"
+    "test": "node --test host.test.js",
+    "test:e2e": "node --test e2e.test.js"
+  },
+  "devDependencies": {
+    "playwright": "^1.66.1"
   }
 }
