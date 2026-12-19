@@ -623,10 +623,21 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       await rustPage.locator("#network-consent").waitFor({ state: "visible" });
       await rustPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
       await rustPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.5.0"));
-      await rustPage.waitForFunction(() => document.querySelector("#app-title").textContent === "Rust SDK fixture");
+      await rustPage.waitForFunction(() => document.querySelector("#app-title").textContent === "Rust SDK framebuffer fixture");
+      await rustPage.locator("#app-frame").waitFor({ state: "visible" });
+      const canvasPixel = (x, y) => rustPage.locator("#app-frame").evaluate((canvas, point) =>
+        Array.from(canvas.getContext("2d").getImageData(point.x, point.y, 1, 1).data), { x, y });
+      assert.deepEqual(await canvasPixel(3, 4), [24, 128, 220, 255], "Rust game must render its initial pixel in Chromium");
+      await rustPage.locator("#app-ui").getByRole("button", { name: "Move right" }).click();
+      await rustPage.waitForFunction(() => {
+        const canvas = document.querySelector("#app-frame");
+        return canvas && !canvas.hidden &&
+          Array.from(canvas.getContext("2d").getImageData(4, 4, 1, 1).data).join(",") === "24,128,220,255";
+      });
+      assert.deepEqual(await canvasPixel(3, 4), [0, 0, 0, 255], "Rust event must clear the previous pixel");
       assert(rustLogs.some((line) => line.includes("Rust guest fixture started")), "Rust SDK fixture must run in Chromium's Wasm engine");
       assert.equal(backendRequests.length, 3, "the Rust ABI fixture has no network import or backend traffic");
-      console.log("Phase 2 Rust browser record: signed Rust SDK fixture started and rendered in Chromium.");
+      console.log("Phase 2 Rust browser record: signed Rust framebuffer guest started in Chromium and moved its pixel through a host button event.");
     }
     await context.close();
   } finally {

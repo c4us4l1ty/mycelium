@@ -538,7 +538,7 @@ test("browser worker parser survives deterministic fuzz and differentially match
   assert.equal(messages[0].type, "error", "worker must fail closed when its shape scan accepts an engine-invalid sample");
 });
 
-test("compiled Rust SDK fixture runs within the browser-host module profile when CI supplies it", async (t) => {
+test("compiled Rust SDK framebuffer fixture draws and responds to browser-host events when CI supplies it", async (t) => {
   const fixturePath = process.env.MYCELIUM_RUST_FIXTURE_WASM;
   if (!fixturePath) {
     t.skip("CI did not supply the compiled Rust guest fixture");
@@ -567,7 +567,25 @@ test("compiled Rust SDK fixture runs within the browser-host module profile when
   assert.equal(started.status, 0);
   assert.equal(started.events, true);
   assert.ok(messages.some((message) => message.type === "log" && message.text === "Rust guest fixture started"));
-  assert.ok(messages.some((message) => message.type === "ui" && JSON.parse(message.json).title === "Rust SDK fixture"));
+  assert.ok(messages.some((message) => message.type === "ui" &&
+    JSON.parse(message.json).title === "Rust SDK framebuffer fixture" &&
+    JSON.parse(message.json).elements.some((element) => element.type === "button" && element.id === "move-right")));
+  const initialFrame = messages.find((message) => message.type === "frame");
+  assert.deepEqual([initialFrame.width, initialFrame.height, initialFrame.stride], [8, 8, 32]);
+  const pixelAt = (frame, x, y) => {
+    const offset = (y * frame.width + x) * 4;
+    return [...new Uint8Array(frame.rgba).slice(offset, offset + 4)];
+  };
+  assert.deepEqual(pixelAt(initialFrame, 3, 4), [24, 128, 220, 255]);
+
+  messages.length = 0;
+  await self.onmessage({ data: {
+    type: "event",
+    event: { abi: "mycelium.event.v0", type: "button_activate", target_id: "move-right" },
+  } });
+  assert.deepEqual(messages.map((message) => message.type), ["frame", "event_done"]);
+  assert.deepEqual(pixelAt(messages[0], 4, 4), [24, 128, 220, 255]);
+  assert.deepEqual(pixelAt(messages[0], 3, 4), [0, 0, 0, 255]);
 });
 
 test("compiled C++ framebuffer fixture draws and responds to browser-host events when CI supplies it", async (t) => {
