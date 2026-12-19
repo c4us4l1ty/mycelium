@@ -306,8 +306,14 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     sitePage.on("console", (message) => embeddedLogs.push(message.text()));
     await sitePage.goto(`https://publisher.test:${publisherPort}/embed`);
     const appFrame = sitePage.frameLocator("iframe");
+    assert.equal(await appFrame.locator("#origin").inputValue(), appOrigin);
+    assert.equal(await appFrame.locator("#app-id").inputValue(), "studio.phase3.demo");
+    assert.equal(await appFrame.locator("#key-id").inputValue(), keyId);
     await appFrame.locator("#launch").click();
-    await appFrame.locator("#network-consent").waitFor({ state: "visible" });
+    await waitUntil(async () => (await appFrame.locator("#network-consent").isVisible()) ||
+      !(await appFrame.locator("#status").innerText()).includes("Fetching and verifying"));
+    assert(await appFrame.locator("#network-consent").isVisible(),
+      `embedded host did not request consent: ${await appFrame.locator("#status").innerText()}; console=${embeddedLogs.join(" | ")}`);
     await appFrame.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
     await waitUntil(async () => {
       try { return (await appFrame.locator("#status").innerText()).includes("Running studio.phase3.demo"); }
