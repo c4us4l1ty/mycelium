@@ -532,15 +532,7 @@ function requestNetworkConsent(app, origins) {
   return new Promise((resolve) => {
     dialog.addEventListener("close", () => {
       const granted = dialog.returnValue === "allow";
-      // This prompt opens after asynchronous descriptor/key fetches, so the
-      // browser's implicit dialog focus restoration may target <body>. Restore
-      // keyboard focus deliberately to the launch control on either decision.
-      // Let the browser finish its native dialog focus-restoration step first;
-      // it may otherwise overwrite this focus() call with <body>.
-      setTimeout(() => {
-        document.querySelector("#launch")?.focus();
-        resolve(granted);
-      }, 0);
+      resolve(granted);
     }, { once: true });
     dialog.showModal();
   });
@@ -695,6 +687,9 @@ function initPage() {
     } finally {
       button.disabled = false;
       cancelButton.hidden = true;
+      // The consent dialog opens after async verification, so native focus
+      // restoration can land on <body>. Restore focus after re-enabling launch.
+      button.focus();
       activeLaunchController = undefined;
     }
   });
