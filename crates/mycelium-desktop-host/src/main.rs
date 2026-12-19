@@ -97,8 +97,19 @@ fn main() -> Result<()> {
     let app_name = release.payload.app.name.clone();
     let app_id = release.payload.app.id.clone();
     let app_version = release.payload.app.version.clone();
+    let trust_description = if pin.is_some() {
+        "independent app/key pin".to_string()
+    } else {
+        "local trust state; rollback protection unavailable".to_string()
+    };
 
-    let app = DesktopHost::new(session, output, app_id.clone(), app_version);
+    let app = DesktopHost::new(
+        session,
+        output,
+        app_id.clone(),
+        app_version,
+        trust_description,
+    );
     let options = eframe::NativeOptions::default();
     eframe::run_native(
         &format!("{app_name} — Mycelium"),
@@ -152,6 +163,7 @@ struct DesktopHost {
     output: ExecutionOutput,
     app_id: String,
     app_version: String,
+    trust_description: String,
     input_values: HashMap<String, String>,
     pending_events: VecDeque<String>,
     last_error: Option<String>,
@@ -165,12 +177,14 @@ impl DesktopHost {
         output: ExecutionOutput,
         app_id: String,
         app_version: String,
+        trust_description: String,
     ) -> Self {
         Self {
             session,
             output,
             app_id,
             app_version,
+            trust_description,
             input_values: HashMap::new(),
             pending_events: VecDeque::new(),
             last_error: None,
@@ -232,8 +246,8 @@ impl eframe::App for DesktopHost {
         egui::TopBottomPanel::top("mycelium-host-bar").show(context, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!(
-                    "{} v{} · verified by selected pin",
-                    self.app_id, self.app_version
+                    "{} v{} · verified against {}",
+                    self.app_id, self.app_version, self.trust_description
                 ));
                 if ui.button("Stop guest").clicked() {
                     match self.session.stop() {
