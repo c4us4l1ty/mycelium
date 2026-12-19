@@ -205,7 +205,8 @@ fn c_sdk_framebuffer_fixture_runs_and_moves_through_the_reference_host() {
         &[24, 128, 220, 255]
     );
 
-    let event = r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"move-right"}"#;
+    let event =
+        r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"move-right"}"#;
     let moved = execute_release_with_events(
         &release,
         &key,
