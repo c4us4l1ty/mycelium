@@ -38,6 +38,11 @@
 //! event payloads), enforces byte budgets from `mycelium_core`, and
 //! returns it as plain data. It never renders output and never treats
 //! guest data as HTML or any other markup.
+//!
+//! [`GuestSession`] keeps one verified Wasmi instance alive across event
+//! calls. Each guest entrypoint has its own fuel budget; a UI host must
+//! apply a separate event-rate policy and render the returned data through
+//! trusted widgets.
 
 mod error;
 mod executor;
@@ -47,10 +52,40 @@ mod schema;
 mod state;
 
 pub use error::ExecutionError;
+pub use executor::GuestSession;
 pub use limits::ExecutionLimits;
 pub use output::{ExecutionOutput, SubmittedFrame};
 
-use mycelium_core::{PublisherPublicKey, SignedRelease};
+use mycelium_core::{
+    verify_pinned_release_artifact, PublisherPublicKey, PublisherTrustPin, SignedRelease,
+};
+
+/// Verify the app-specific publisher pin and artifact, then start one live
+/// guest instance using default execution limits.
+///
+/// The caller must obtain `pin` through a trusted channel. Static pins do
+/// not provide key-rotation or rollback policy; use protected trust-state
+/// storage when those properties are required.
+pub fn start_pinned_session(
+    release: &SignedRelease,
+    pin: &PublisherTrustPin,
+    trusted_key: &PublisherPublicKey,
+    wasm: &[u8],
+) -> Result<GuestSession, ExecutionError> {
+    start_pinned_session_with_limits(release, pin, trusted_key, wasm, ExecutionLimits::default())
+}
+
+/// Like [`start_pinned_session`] with explicit per-entrypoint limits.
+pub fn start_pinned_session_with_limits(
+    release: &SignedRelease,
+    pin: &PublisherTrustPin,
+    trusted_key: &PublisherPublicKey,
+    wasm: &[u8],
+    limits: ExecutionLimits,
+) -> Result<GuestSession, ExecutionError> {
+    verify_pinned_release_artifact(release, pin, trusted_key, wasm)?;
+    executor::start_verified_inner(wasm, limits, None)
+}
 
 /// Verify `release` against `trusted_key` and its artifact bytes, then
 /// execute the guest with default [`ExecutionLimits`] and no events.

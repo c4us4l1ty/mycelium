@@ -13,10 +13,11 @@ use wasm_consts::*;
 use ed25519_dalek::SigningKey;
 use mycelium_core::{
     artifact_sha256, sign_release, AppIdentity, ArtifactDescriptor, PublisherPublicKey,
-    ReleasePayload, SignedRelease, HOST_ABI, RELEASE_FORMAT,
+    PublisherTrustPin, ReleasePayload, SignedRelease, HOST_ABI, RELEASE_FORMAT, TRUST_PIN_FORMAT,
 };
 use mycelium_host::{
-    execute_release, execute_release_with_events, ExecutionError, ExecutionLimits, ExecutionOutput,
+    execute_release, execute_release_with_events, start_pinned_session, ExecutionError,
+    ExecutionLimits, ExecutionOutput,
 };
 
 const VALID_EVENT: &str =
@@ -42,6 +43,14 @@ fn signed(wasm: &[u8]) -> (SignedRelease, PublisherPublicKey) {
         capabilities: vec![],
     };
     sign_release(payload, &SigningKey::from_bytes(&[7u8; 32])).expect("sign release")
+}
+
+fn pin_for(release: &SignedRelease, key: &PublisherPublicKey) -> PublisherTrustPin {
+    PublisherTrustPin {
+        format: TRUST_PIN_FORMAT.into(),
+        app_id: release.payload.app.id.clone(),
+        key_id: key.key_id.clone(),
+    }
 }
 
 fn run(wasm: &[u8]) -> Result<ExecutionOutput, ExecutionError> {
@@ -332,6 +341,40 @@ fn memory_over_budget_is_rejected_at_instantiation() {
 fn optional_stop_export_with_correct_signature_is_accepted() {
     let out = run(STOP_EXPORT).expect("stop export");
     assert_eq!(out.status, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Pinned, live guest sessions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pinned_session_keeps_guest_live_across_multiple_events() {
+    let (release, key) = signed(EVENT_GROUP_FULL);
+    let pin = pin_for(&release, &key);
+    let mut session =
+        start_pinned_session(&release, &pin, &key, EVENT_GROUP_FULL).expect("trusted guest starts");
+
+    assert!(session.is_running());
+    session.dispatch_event(VALID_EVENT).expect("first event");
+    session.dispatch_event(VALID_EVENT).expect("second event");
+
+    let output = session.output();
+    assert_eq!(output.logs, vec![VALID_EVENT, VALID_EVENT]);
+    assert!(output.fuel_consumed > 0);
+    session.stop().expect("session stops");
+    assert!(!session.is_running());
+}
+
+#[test]
+fn pinned_session_rejects_wrong_app_pin_before_execution() {
+    let (release, key) = signed(STATUS0);
+    let mut pin = pin_for(&release, &key);
+    pin.app_id = "other.app".into();
+
+    let err = start_pinned_session(&release, &pin, &key, STATUS0)
+        .err()
+        .expect("wrong app pin rejected");
+    assert!(matches!(err, ExecutionError::Release(_)), "{err:?}");
 }
 
 // ---------------------------------------------------------------------------

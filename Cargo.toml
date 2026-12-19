@@ -4,6 +4,7 @@ members = [
     "crates/mycelium-core",
     "crates/mycelium-cli",
     "crates/mycelium-host",
+    "crates/mycelium-desktop-host",
     "sdk/rust",
 ]
 

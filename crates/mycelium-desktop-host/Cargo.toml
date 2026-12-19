@@ -1,0 +1,19 @@
+[package]
+name = "mycelium-desktop-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "mycelium-desktop-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+mycelium-core = { path = "../mycelium-core" }
+mycelium-host = { path = "../mycelium-host" }
+serde_json.workspace = true
