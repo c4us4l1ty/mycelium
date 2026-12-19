@@ -7,10 +7,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, extname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { chromium, firefox, webkit } from "playwright";
 import { canonicalJson } from "./host.js";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
+const browserEngines = { chromium, firefox, webkit };
+const browserEngineName = process.env.MYCELIUM_BROWSER ?? "chromium";
+const browserEngine = browserEngines[browserEngineName];
+if (!browserEngine) throw new Error(`unsupported MYCELIUM_BROWSER engine: ${browserEngineName}`);
+const playwrightVersion = JSON.parse(readFileSync(new URL("./node_modules/playwright/package.json", import.meta.url), "utf8")).version;
 const u32 = (number) => {
   const bytes = [];
   let value = number >>> 0;
@@ -330,14 +335,19 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
 
   let browser;
   try {
-    browser = await chromium.launch({
+    browser = await browserEngine.launch({
       headless: true,
-      ...(process.env.MYCELIUM_CHROMIUM_PATH ? { executablePath: process.env.MYCELIUM_CHROMIUM_PATH } : {}),
-      args: [
-        ...(process.env.MYCELIUM_CHROMIUM_PATH ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
-        "--host-resolver-rules=MAP runtime.test 127.0.0.1,MAP publisher.test 127.0.0.1,MAP api.test 127.0.0.1",
-      ],
+      ...(browserEngineName === "chromium" && process.env.MYCELIUM_CHROMIUM_PATH
+        ? { executablePath: process.env.MYCELIUM_CHROMIUM_PATH }
+        : {}),
+      ...(browserEngineName === "chromium" ? {
+        args: [
+          ...(process.env.MYCELIUM_CHROMIUM_PATH ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
+          "--host-resolver-rules=MAP runtime.test 127.0.0.1,MAP publisher.test 127.0.0.1,MAP api.test 127.0.0.1",
+        ],
+      } : {}),
     });
+    console.log(`Browser matrix record: engine=${browserEngineName} version=${browser.version()} playwright=${playwrightVersion} node=${process.version}`);
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     await context.addCookies([{ name: "ambient", value: "must-not-leak", domain: "api.test", path: "/", secure: true, sameSite: "None" }]);
     const page = await context.newPage();
@@ -347,7 +357,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     // Mycelium launcher: the shortcut stores only an origin link; the app is fetched at launch.
     await page.goto(`${hostOrigin}/launcher.html`);
     assert.equal(await page.evaluate(() => self.originAgentCluster), true,
-      "the runtime host should opt into an origin-keyed agent cluster when supported by Chromium");
+      `${browserEngineName} runtime host must apply the origin-keyed agent cluster response header`);
     await page.locator("#shortcut-name").fill("Phase 3 fixture");
     await page.locator("#shortcut-app-id").fill("studio.phase3.demo");
     await page.locator("#shortcut-origin").fill(appOrigin);
@@ -507,7 +517,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     assert.equal(await appFrame.locator("#launch").evaluate(() => isSecureContext), true,
       "embedded host must run in a secure HTTPS context with the tested CSP response policy");
     assert.equal(await appFrame.locator("#launch").evaluate(() => self.originAgentCluster), true,
-      "embedded runtime should retain its origin-keyed agent cluster");
+      `${browserEngineName} embedded runtime must retain its origin-keyed agent cluster`);
     assert.equal(await appFrame.locator("#launch").evaluate(() => {
       try { void parent.document; return false; } catch (error) { return error.name === "SecurityError"; }
     }), true, "cross-origin publisher page must not read the runtime document");
@@ -572,7 +582,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       await cppPage.locator("#app-frame").waitFor({ state: "visible" });
       const canvasPixel = (x, y) => cppPage.locator("#app-frame").evaluate((canvas, point) =>
         Array.from(canvas.getContext("2d").getImageData(point.x, point.y, 1, 1).data), { x, y });
-      assert.deepEqual(await canvasPixel(3, 4), [24, 128, 220, 255], "C++ game must render its initial player position in Chromium");
+      assert.deepEqual(await canvasPixel(3, 4), [24, 128, 220, 255], "C++ game must render its initial player position in the selected browser engine");
       await cppPage.locator("#app-ui").getByRole("button", { name: "Move right" }).click();
       await cppPage.waitForFunction(() => {
         const canvas = document.querySelector("#app-frame");
@@ -581,7 +591,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       });
       assert.deepEqual(await canvasPixel(3, 4), [0, 0, 0, 255], "C++ game event must clear the previous player position");
       assert.equal(backendRequests.length, 3, "the framebuffer fixture has no network import or backend traffic");
-      console.log("Phase 2 C++ browser record: signed C++ framebuffer guest started in Chromium and moved its pixel through a host button event.");
+      console.log("Phase 2 C++ browser record: signed C++ framebuffer guest started in the selected browser engine and moved its pixel through a host button event.");
     }
 
     if (process.env.MYCELIUM_C_FIXTURE_WASM) {
@@ -598,7 +608,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       await cPage.locator("#app-frame").waitFor({ state: "visible" });
       const canvasPixel = (x, y) => cPage.locator("#app-frame").evaluate((canvas, point) =>
         Array.from(canvas.getContext("2d").getImageData(point.x, point.y, 1, 1).data), { x, y });
-      assert.deepEqual(await canvasPixel(3, 4), [24, 128, 220, 255], "C game must render its initial pixel in Chromium");
+      assert.deepEqual(await canvasPixel(3, 4), [24, 128, 220, 255], "C game must render its initial pixel in the selected browser engine");
       await cPage.locator("#app-ui").getByRole("button", { name: "Move right" }).click();
       await cPage.waitForFunction(() => {
         const canvas = document.querySelector("#app-frame");
@@ -607,7 +617,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       });
       assert.deepEqual(await canvasPixel(3, 4), [0, 0, 0, 255], "C event must clear the previous pixel");
       assert.equal(backendRequests.length, 3, "the C framebuffer fixture has no network import or backend traffic");
-      console.log("Phase 2 C browser record: signed C framebuffer guest started in Chromium and moved its pixel through a host button event.");
+      console.log("Phase 2 C browser record: signed C framebuffer guest started in the selected browser engine and moved its pixel through a host button event.");
     }
 
     if (process.env.MYCELIUM_RUST_FIXTURE_WASM) {
@@ -627,7 +637,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       await rustPage.locator("#app-frame").waitFor({ state: "visible" });
       const canvasPixel = (x, y) => rustPage.locator("#app-frame").evaluate((canvas, point) =>
         Array.from(canvas.getContext("2d").getImageData(point.x, point.y, 1, 1).data), { x, y });
-      assert.deepEqual(await canvasPixel(3, 4), [24, 128, 220, 255], "Rust game must render its initial pixel in Chromium");
+      assert.deepEqual(await canvasPixel(3, 4), [24, 128, 220, 255], "Rust game must render its initial pixel in the selected browser engine");
       await rustPage.locator("#app-ui").getByRole("button", { name: "Move right" }).click();
       await rustPage.waitForFunction(() => {
         const canvas = document.querySelector("#app-frame");
@@ -635,9 +645,9 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
           Array.from(canvas.getContext("2d").getImageData(4, 4, 1, 1).data).join(",") === "24,128,220,255";
       });
       assert.deepEqual(await canvasPixel(3, 4), [0, 0, 0, 255], "Rust event must clear the previous pixel");
-      assert(rustLogs.some((line) => line.includes("Rust guest fixture started")), "Rust SDK fixture must run in Chromium's Wasm engine");
+      assert(rustLogs.some((line) => line.includes("Rust guest fixture started")), "Rust SDK fixture must run in the selected browser engine Wasm runtime");
       assert.equal(backendRequests.length, 3, "the Rust ABI fixture has no network import or backend traffic");
-      console.log("Phase 2 Rust browser record: signed Rust framebuffer guest started in Chromium and moved its pixel through a host button event.");
+      console.log("Phase 2 Rust browser record: signed Rust framebuffer guest started in the selected browser engine and moved its pixel through a host button event.");
     }
     await context.close();
   } finally {

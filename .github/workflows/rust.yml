@@ -70,10 +70,16 @@ jobs:
       - run: npm test --prefix web-host
 
   browser-e2e:
-    name: Real Chromium launch and HTTPS capability E2E
+    name: Real ${{ matrix.browser }} launch and HTTPS capability E2E
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
     steps:
       - uses: actions/checkout@v4
+      - name: Map test origins for non-Chromium engines
+        run: sudo sh -c 'echo "127.0.0.1 runtime.test publisher.test api.test" >> /etc/hosts'
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -101,12 +107,13 @@ jobs:
           node-version: 22
       - run: npm ci
         working-directory: web-host
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
         working-directory: web-host
       - name: Run real-browser Phase 3 test
         working-directory: web-host
         env:
           MYCELIUM_BIN_PATH: ${{ github.workspace }}/target/debug/mycelium
+          MYCELIUM_BROWSER: ${{ matrix.browser }}
           MYCELIUM_C_FIXTURE_WASM: ${{ github.workspace }}/target/wasm-fixtures/mycelium_c_guest.wasm
           MYCELIUM_CPP_FIXTURE_WASM: ${{ github.workspace }}/target/wasm-fixtures/mycelium_cpp_guest.wasm
         run: |
@@ -114,14 +121,16 @@ jobs:
           npm run test:e2e > /tmp/mycelium-browser-e2e.log 2>&1
           result=$?
           cat /tmp/mycelium-browser-e2e.log
+          if [ "$result" -eq 0 ]; then outcome=PASS; else outcome=FAIL; fi
+          records="$(grep -E '^# (Browser matrix record:|Phase [23] .*browser record:)' /tmp/mycelium-browser-e2e.log || true)"
+          {
+            printf '### %s browser E2E: %s\n\n' "$MYCELIUM_BROWSER" "$outcome"
+            printf '%s\n' "$records"
+          } >> "$GITHUB_STEP_SUMMARY"
           if [ "$result" -ne 0 ]; then
             details="$(tail -n 45 /tmp/mycelium-browser-e2e.log | tr '\n' ' ' | cut -c1-5000)"
             echo "::error title=Browser E2E failure details::$details"
             exit "$result"
-          fi
-          record="$(grep '^# Phase 3 browser record:' /tmp/mycelium-browser-e2e.log | tail -n 1 || true)"
-          if [ -n "$record" ]; then
-            printf '### Phase 3 browser conformance record\n\n%s\n' "$record" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   msrv:
