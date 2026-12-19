@@ -1,0 +1,33 @@
+name: Browser Wasm parser fuzz
+
+on:
+  pull_request:
+    paths:
+      - "web-host/**"
+      - ".github/workflows/wasm-parser-fuzz.yml"
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser-parser:
+    name: Browser parser seed ${{ matrix.seed }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1592594996, 3735928559, 305419896, 286331153]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run differential malformed-module fuzz cases
+        env:
+          MYCELIUM_WASM_FUZZ_CASES: "10000"
+          MYCELIUM_WASM_FUZZ_SEED: ${{ matrix.seed }}
+        run: npm run test:parser-fuzz --prefix web-host

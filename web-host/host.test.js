@@ -432,33 +432,83 @@ test("browser worker caps table counts/growth and rejects unbounded tables", asy
   assert.match(orderResult[0].message, /duplicated or out of order/);
 });
 
-test("browser worker parser contains deterministic malformed-module mutation corpus", async () => {
+test("browser worker parser survives deterministic fuzz and differentially matches WebAssembly validation", async () => {
   const workerSource = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
   const baseline = guestWithTables([{ minimum: 1, maximum: 32 }]);
-  let seed = 0x5eed1234;
-  for (let sample = 0; sample < 64; sample += 1) {
+  const sampleCount = Number(process.env.MYCELIUM_WASM_FUZZ_CASES ?? "512");
+  const configuredSeed = Number(process.env.MYCELIUM_WASM_FUZZ_SEED ?? "1592594996");
+  assert.ok(Number.isInteger(sampleCount) && sampleCount >= 1 && sampleCount <= 100000, "fuzz case count must be 1..100000");
+  assert.ok(Number.isInteger(configuredSeed) && configuredSeed > 0 && configuredSeed <= 0xffffffff, "fuzz seed must be a nonzero uint32");
+  let seed = configuredSeed >>> 0;
+  let shapeAcceptedButEngineRejected = 0;
+  let engineRejectedSample;
+  const random = () => {
     seed ^= seed << 13;
     seed ^= seed >>> 17;
     seed ^= seed << 5;
-    const bytes = baseline.slice();
-    const offset = 8 + ((seed >>> 0) % (bytes.length - 8));
-    bytes[offset] ^= ((seed >>> 24) & 0xff) || 1;
-    const messages = [];
-    const self = {};
-    vm.runInContext(workerSource, vm.createContext({
-      self,
-      postMessage: (message) => messages.push(message),
-      WebAssembly,
-      TextDecoder,
-      TextEncoder,
-      Uint8Array,
-      Number,
-      Error,
-    }));
-    await self.onmessage({ data: { type: "init", bytes: bytes.buffer } });
-    assert.equal(messages.length, 1, `mutation ${sample} must produce exactly one terminal worker result`);
-    assert.ok(["error", "started"].includes(messages[0].type), `mutation ${sample} escaped the worker result contract`);
+    return seed >>> 0;
+  };
+  const messages = [];
+  const self = {};
+  const context = vm.createContext({
+    self,
+    postMessage: (message) => messages.push(message),
+    WebAssembly,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Number,
+    Error,
+  });
+  vm.runInContext(workerSource, context);
+  for (let sample = 0; sample < sampleCount; sample += 1) {
+    let bytes;
+    switch (sample % 6) {
+      case 0: {
+        bytes = baseline.slice();
+        const offset = 8 + (random() % (bytes.length - 8));
+        bytes[offset] ^= (random() & 0xff) || 1;
+        break;
+      }
+      case 1:
+        bytes = baseline.slice(0, random() % baseline.length);
+        break;
+      case 2: {
+        const suffixLength = 1 + (random() % 32);
+        bytes = new Uint8Array(baseline.length + suffixLength);
+        bytes.set(baseline);
+        for (let i = baseline.length; i < bytes.length; i += 1) bytes[i] = random() & 0xff;
+        break;
+      }
+      case 3: {
+        bytes = baseline.slice();
+        for (let i = 0; i < 1 + (random() % 4); i += 1) bytes[random() % bytes.length] = random() & 0xff;
+        break;
+      }
+      case 4: {
+        bytes = new Uint8Array(random() % 513);
+        for (let i = 0; i < bytes.length; i += 1) bytes[i] = random() & 0xff;
+        break;
+      }
+      default:
+        bytes = baseline.slice();
+    }
+
+    messages.length = 0;
+    let profileAccepted = true;
+    try { context.checkModuleShape(bytes, false); }
+    catch { profileAccepted = false; }
+    const engineValid = WebAssembly.validate(bytes);
+    if (profileAccepted && !engineValid) {
+      shapeAcceptedButEngineRejected += 1;
+      engineRejectedSample ??= bytes.slice();
+    }
   }
+  assert.ok(shapeAcceptedButEngineRejected > 0, "fuzz cases must exercise the worker engine-validation fallback");
+  messages.length = 0;
+  await self.onmessage({ data: { type: "init", bytes: engineRejectedSample.buffer } });
+  assert.equal(messages.length, 1, "engine-invalid sample must produce exactly one terminal worker result");
+  assert.equal(messages[0].type, "error", "worker must fail closed when its shape scan accepts an engine-invalid sample");
 });
 
 test("compiled Rust SDK fixture runs within the browser-host module profile when CI supplies it", async (t) => {

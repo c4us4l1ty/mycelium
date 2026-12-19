@@ -5,6 +5,7 @@
   "scripts": {
     "test": "node --test host.test.js",
     "test:e2e": "node --test e2e.test.js",
+    "test:parser-fuzz": "node --test --test-name-pattern='browser worker parser survives deterministic fuzz' host.test.js",
     "check:deployment": "node check-deployment.js"
   },
   "devDependencies": {
