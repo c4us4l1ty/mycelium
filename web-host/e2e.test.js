@@ -514,8 +514,8 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     const measuredTransfers = publisherTransfers.slice(transferByteStart);
     const artifactTransfers = measuredTransfers.filter((transfer) => transfer.path.endsWith("app.wasm")).length;
     assert.equal(artifactTransfers, 4, "three launches transfer the selected artifact; one tampered artifact is transferred but rejected before execution");
-    assert.equal(measuredTransfers.length, 16,
-      "three launches transfer descriptor, key, and artifact; stale/interrupted attempts stop after metadata; the tampered attempt transfers one artifact");
+    assert.equal(measuredTransfers.length, 18,
+      "three launches transfer descriptor, key, and artifact; canceled-consent, stale, and interrupted attempts stop after metadata; the tampered attempt transfers one artifact");
     const completedResponseBytes = measuredTransfers.reduce((total, transfer) => total + transfer.size, 0);
     assert(completedResponseBytes > 0);
     console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; 3 artifacts launched, 1 tampered artifact rejected; ${completedResponseBytes} complete publisher-response bytes counted (stale/interrupted metadata included, partial bytes excluded); canceled after ${interruptedArtifactBytes}/${artifact.byteLength} artifact bytes; rollback, offline, and 503 failed closed; no artifact cache reused.`);
