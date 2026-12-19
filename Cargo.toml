@@ -29,3 +29,5 @@ wasmparser = "0.224"
 url = "2"
 anyhow = "1"
 keyring = { version = "=3.6.3", default-features = false, features = ["apple-native", "windows-native", "linux-native-sync-persistent", "crypto-rust", "vendored"] }
+tempfile = "3"
+ureq = { version = "2.12.1", default-features = false, features = ["tls"] }

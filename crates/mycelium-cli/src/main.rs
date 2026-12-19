@@ -16,6 +16,8 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tempfile::TempDir;
+use url::Url;
 use wasmparser::{
     CompositeInnerType, ExternalKind, Parser as WasmParser, Payload, TypeRef, ValType, Validator,
 };
@@ -48,7 +50,7 @@ enum Commands {
     Keygen(KeygenArgs),
     /// Run the configured project build and produce a signed release directory.
     Build(BuildArgs),
-    /// Launch an existing local release through the experimental native host.
+    /// Launch a local release or fetch a direct HTTPS origin through the experimental native host.
     Run(RunArgs),
     /// Verify a signature, supplied publisher key, optional pin, and artifact.
     /// Trust in the key or pin source must be established separately.
@@ -102,11 +104,14 @@ struct BuildArgs {
 #[derive(Debug, Args)]
 struct RunArgs {
     /// Existing local signed release descriptor.
-    #[arg(long)]
-    release: PathBuf,
-    /// Publisher public-key record expected by the supplied trust source.
+    #[arg(long, conflicts_with = "origin", required_unless_present = "origin")]
+    release: Option<PathBuf>,
+    /// HTTPS directory URL containing release.json, publisher.public.json, and the artifact.
+    #[arg(long, conflicts_with = "release", required_unless_present = "release")]
+    origin: Option<String>,
+    /// Optional publisher public-key record; remote mode fetches this from the origin if omitted.
     #[arg(long, visible_alias = "publisher-key")]
-    key: PathBuf,
+    key: Option<PathBuf>,
     /// Explicit path to the experimental native host executable.
     #[arg(long)]
     host_binary: PathBuf,
@@ -398,17 +403,21 @@ fn build(args: BuildArgs) -> Result<()> {
 }
 
 fn run(args: RunArgs) -> Result<()> {
-    let mut command = build_host_command(&args)?;
+    validate_run_trust_source(&args)?;
+    let prepared = prepare_run_inputs(&args)?;
+    let mut command = build_host_command(&args, &prepared.release_path, &prepared.key_path);
     let status = command
         .status()
         .with_context(|| format!("starting native host {}", args.host_binary.display()))?;
     if !status.success() {
         bail!("native host exited with {status}");
     }
+    // Keep the transient remote staging directory alive until the host exits.
+    drop(prepared);
     Ok(())
 }
 
-fn build_host_command(args: &RunArgs) -> Result<Command> {
+fn validate_run_trust_source(args: &RunArgs) -> Result<()> {
     let trust_sources = [
         args.pin.is_some(),
         args.state.is_some(),
@@ -420,13 +429,42 @@ fn build_host_command(args: &RunArgs) -> Result<Command> {
     if trust_sources != 1 {
         bail!("provide exactly one of --pin, --state, or --os-trust-store");
     }
+    Ok(())
+}
 
+struct PreparedRunInputs {
+    release_path: PathBuf,
+    key_path: PathBuf,
+    _staging: Option<TempDir>,
+}
+
+fn prepare_run_inputs(args: &RunArgs) -> Result<PreparedRunInputs> {
+    if let Some(origin) = &args.origin {
+        stage_remote_release(origin, args)
+    } else {
+        let release_path = args
+            .release
+            .clone()
+            .context("provide --release or --origin")?;
+        let key_path = args
+            .key
+            .clone()
+            .context("local launch requires --key/--publisher-key")?;
+        Ok(PreparedRunInputs {
+            release_path,
+            key_path,
+            _staging: None,
+        })
+    }
+}
+
+fn build_host_command(args: &RunArgs, release_path: &Path, key_path: &Path) -> Command {
     let mut command = Command::new(&args.host_binary);
     command
         .arg("--release")
-        .arg(&args.release)
+        .arg(release_path)
         .arg("--key")
-        .arg(&args.key);
+        .arg(key_path);
     if let Some(pin) = &args.pin {
         command.arg("--pin").arg(pin);
     } else if let Some(state) = &args.state {
@@ -434,7 +472,152 @@ fn build_host_command(args: &RunArgs) -> Result<Command> {
     } else {
         command.arg("--os-trust-store");
     }
-    Ok(command)
+    command
+}
+
+fn stage_remote_release(origin: &str, args: &RunArgs) -> Result<PreparedRunInputs> {
+    let base = parse_https_origin(origin)?;
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .timeout_write(std::time::Duration::from_secs(10))
+        .build();
+
+    let release_url = origin_resource_url(&base, "release.json")?;
+    let release_bytes = fetch_bounded(&agent, &release_url, MAX_RELEASE_DESCRIPTOR_BYTES)?;
+    let release: mycelium_core::SignedRelease = serde_json::from_slice(&release_bytes)
+        .context("parsing remote signed release descriptor")?;
+    release.payload.validate()?;
+
+    let key_bytes = match args.key.as_deref() {
+        Some(path) => read_bounded(path, MAX_PUBLISHER_KEY_RECORD_BYTES)
+            .with_context(|| format!("reading publisher key {}", path.display()))?,
+        None => {
+            let key_url = origin_resource_url(&base, "publisher.public.json")?;
+            fetch_bounded(&agent, &key_url, MAX_PUBLISHER_KEY_RECORD_BYTES)?
+        }
+    };
+    let public_key: PublisherPublicKey =
+        serde_json::from_slice(&key_bytes).context("parsing remote publisher key")?;
+    verify_remote_trust(&release, &public_key, args)?;
+
+    let artifact_url = origin_resource_url(&base, &release.payload.artifact.path)?;
+    let artifact_limit = usize::try_from(release.payload.artifact.size)
+        .context("remote artifact size does not fit this host")?;
+    let wasm = fetch_bounded(&agent, &artifact_url, artifact_limit)?;
+    verify_artifact(&release, &wasm).context("verifying downloaded artifact bytes")?;
+
+    let staging = TempDir::new().context("creating transient remote-release staging directory")?;
+    let release_path = staging.path().join("release.json");
+    let key_path = staging.path().join("publisher.public.json");
+    write_new_file(&release_path, &release_bytes, 0o600)?;
+    write_new_file(&key_path, &key_bytes, 0o600)?;
+
+    let artifact_relative = Path::new(&release.payload.artifact.path);
+    let artifact_path = staging.path().join(artifact_relative);
+    if !artifact_path.starts_with(staging.path()) {
+        bail!("remote artifact path escapes transient staging directory");
+    }
+    if let Some(parent) = artifact_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_new_file(&artifact_path, &wasm, 0o600)?;
+
+    Ok(PreparedRunInputs {
+        release_path,
+        key_path,
+        _staging: Some(staging),
+    })
+}
+
+fn verify_remote_trust(
+    release: &mycelium_core::SignedRelease,
+    public_key: &PublisherPublicKey,
+    args: &RunArgs,
+) -> Result<()> {
+    if let Some(path) = &args.pin {
+        let pin: PublisherTrustPin =
+            serde_json::from_slice(&read_bounded(path, MAX_TRUST_PIN_BYTES)?)?;
+        verify_pinned_release(release, &pin, public_key)?;
+    } else if let Some(path) = &args.state {
+        let state: PublisherTrustState =
+            serde_json::from_slice(&read_bounded(path, MAX_TRUST_STATE_BYTES)?)?;
+        verify_trust_state_release(release, &state, public_key)?;
+    } else {
+        let store = OsTrustStore::default();
+        let state = store
+            .load(&release.payload.app.id)
+            .context("loading OS-backed trust state before remote artifact fetch")?
+            .context("no OS-backed trust state initialized for remote app")?;
+        verify_trust_state_release(release, &state, public_key)?;
+    }
+    Ok(())
+}
+
+fn parse_https_origin(origin: &str) -> Result<Url> {
+    let mut base = Url::parse(origin).context("parsing HTTPS release origin")?;
+    if base.scheme() != "https"
+        || base.host_str().is_none()
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        bail!("release origin must be a plain HTTPS directory URL without credentials, query, or fragment");
+    }
+    if !base.path().ends_with('/') {
+        let path = format!("{}/", base.path());
+        base.set_path(&path);
+    }
+    Ok(base)
+}
+
+fn origin_resource_url(base: &Url, relative: &str) -> Result<Url> {
+    if relative.is_empty()
+        || relative.starts_with('/')
+        || relative.contains('\\')
+        || relative.contains(':')
+        || !relative
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte))
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        bail!("release resource path must be safe and relative");
+    }
+    let mut url = base.clone();
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("HTTPS origin cannot accept path segments"))?;
+        segments.pop_if_empty();
+        for segment in relative.split('/') {
+            segments.push(segment);
+        }
+    }
+    Ok(url)
+}
+
+fn fetch_bounded(agent: &ureq::Agent, url: &Url, limit: usize) -> Result<Vec<u8>> {
+    let response = agent
+        .get(url.as_str())
+        .call()
+        .with_context(|| format!("fetching {url}"))?;
+    if response.status() != 200 {
+        bail!("fetching {url} returned HTTP status {}", response.status());
+    }
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading response from {url}"))?;
+    if bytes.len() > limit {
+        bail!("response from {url} exceeds the {limit} byte limit");
+    }
+    Ok(bytes)
 }
 
 fn verify(args: VerifyArgs) -> Result<()> {
@@ -1088,8 +1271,9 @@ mod tests {
 
     fn run_args(pin: Option<PathBuf>, state: Option<PathBuf>, os_trust_store: bool) -> RunArgs {
         RunArgs {
-            release: "release dir/release.json".into(),
-            key: "keys/publisher key.json".into(),
+            release: Some("release dir/release.json".into()),
+            origin: None,
+            key: Some("keys/publisher key.json".into()),
             host_binary: "bin/mycelium-desktop-host".into(),
             pin,
             state,
@@ -1097,23 +1281,33 @@ mod tests {
         }
     }
 
+    fn local_command(args: &RunArgs) -> Command {
+        build_host_command(
+            args,
+            args.release.as_deref().unwrap(),
+            args.key.as_deref().unwrap(),
+        )
+    }
+
     #[test]
     fn run_requires_exactly_one_trust_source() {
-        assert!(build_host_command(&run_args(None, None, false)).is_err());
-        assert!(build_host_command(&run_args(
+        assert!(validate_run_trust_source(&run_args(None, None, false)).is_err());
+        assert!(validate_run_trust_source(&run_args(
             Some("pin.json".into()),
             Some("state.json".into()),
             false
         ))
         .is_err());
-        assert!(build_host_command(&run_args(Some("pin.json".into()), None, true)).is_err());
-        assert!(build_host_command(&run_args(None, Some("state.json".into()), true)).is_err());
+        assert!(validate_run_trust_source(&run_args(Some("pin.json".into()), None, true)).is_err());
+        assert!(
+            validate_run_trust_source(&run_args(None, Some("state.json".into()), true)).is_err()
+        );
     }
 
     #[test]
     fn run_forwards_paths_without_shell_interpolation() {
         let args = run_args(Some("pins/trusted app.json".into()), None, false);
-        let command = build_host_command(&args).unwrap();
+        let command = local_command(&args);
         assert_eq!(command.get_program(), args.host_binary.as_os_str());
         let forwarded: Vec<String> = command
             .get_args()
@@ -1134,7 +1328,8 @@ mod tests {
 
     #[test]
     fn run_forwards_os_trust_store_selection() {
-        let command = build_host_command(&run_args(None, None, true)).unwrap();
+        let args = run_args(None, None, true);
+        let command = local_command(&args);
         let forwarded: Vec<String> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -1143,6 +1338,46 @@ mod tests {
             forwarded.last().map(String::as_str),
             Some("--os-trust-store")
         );
+    }
+
+    #[test]
+    fn remote_origin_requires_https_and_rejects_ambiguous_urls() {
+        assert_eq!(
+            parse_https_origin("https://publisher.example/apps/demo")
+                .unwrap()
+                .as_str(),
+            "https://publisher.example/apps/demo/"
+        );
+        for origin in [
+            "http://publisher.example/apps/demo/",
+            "https://user:pass@publisher.example/apps/demo/",
+            "https://publisher.example/apps/demo/?token=secret",
+            "https://publisher.example/apps/demo/#fragment",
+        ] {
+            assert!(parse_https_origin(origin).is_err(), "must reject {origin}");
+        }
+    }
+
+    #[test]
+    fn remote_resource_paths_cannot_escape_the_publisher_origin() {
+        let base = parse_https_origin("https://publisher.example/apps/demo/").unwrap();
+        let artifact = origin_resource_url(&base, "assets/app.wasm").unwrap();
+        assert_eq!(
+            artifact.as_str(),
+            "https://publisher.example/apps/demo/assets/app.wasm"
+        );
+        for path in [
+            "../other.wasm",
+            "/other.wasm",
+            "nested//app.wasm",
+            "C:/app.wasm",
+            "%2e%2e/other.wasm",
+        ] {
+            assert!(
+                origin_resource_url(&base, path).is_err(),
+                "must reject {path}"
+            );
+        }
     }
 
     #[test]
@@ -1176,6 +1411,30 @@ mod tests {
             "p",
         ])
         .is_ok());
+        assert!(Cli::try_parse_from([
+            "mycelium",
+            "run",
+            "--origin",
+            "https://publisher.example/apps/demo/",
+            "--host-binary",
+            "h",
+            "--pin",
+            "p",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "mycelium",
+            "run",
+            "--release",
+            "r",
+            "--origin",
+            "https://publisher.example/apps/demo/",
+            "--host-binary",
+            "h",
+            "--pin",
+            "p",
+        ])
+        .is_err());
     }
 
     fn test_temp_dir(label: &str) -> PathBuf {
