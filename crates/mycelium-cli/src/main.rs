@@ -649,7 +649,10 @@ fn ensure_release_origin_allowed(
     selected: &Url,
 ) -> Result<()> {
     if let Some(allowed_origins) = &release.payload.origins {
-        if !allowed_origins.iter().any(|allowed| allowed == selected.as_str()) {
+        if !allowed_origins
+            .iter()
+            .any(|allowed| allowed == selected.as_str())
+        {
             bail!("selected release origin is not authorized by the signed descriptor");
         }
     }
