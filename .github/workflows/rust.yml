@@ -22,7 +22,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo build -p mycelium-rust-guest-fixture --target wasm32-unknown-unknown
-      - run: MYCELIUM_RUST_FIXTURE_WASM=target/wasm32-unknown-unknown/debug/mycelium_rust_guest_fixture.wasm cargo test --workspace
+      - name: Test workspace with compiled Rust guest fixture
+        run: |
+          fixture_wasm="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"
+          test -n "$fixture_wasm"
+          MYCELIUM_RUST_FIXTURE_WASM="$fixture_wasm" cargo test --workspace
       - run: cargo build -p mycelium-sdk --target wasm32-unknown-unknown
       - run: cargo clippy --workspace --all-targets
       - name: Check C and C++ guest header helpers
@@ -51,8 +55,10 @@ jobs:
       - name: Test workspace on declared MSRV
         run: |
           cargo build -p mycelium-rust-guest-fixture --target wasm32-unknown-unknown
+          fixture_wasm="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"
+          test -n "$fixture_wasm"
           set +e
-          MYCELIUM_RUST_FIXTURE_WASM=target/wasm32-unknown-unknown/debug/mycelium_rust_guest_fixture.wasm cargo test --workspace > /tmp/msrv-test.log 2>&1
+          MYCELIUM_RUST_FIXTURE_WASM="$fixture_wasm" cargo test --workspace > /tmp/msrv-test.log 2>&1
           status=$?
           cat /tmp/msrv-test.log
           if [ "$status" -ne 0 ]; then
