@@ -35,8 +35,9 @@ Import module name: `mycelium_host_v0`. Imports must match the listed function s
 | `log` | `(ptr: i32, len: i32) -> ()` | Send bounded UTF-8 diagnostic text to host logs. No secrets should be logged. |
 | `ui_submit` | `(ptr: i32, len: i32) -> ()` | Submit a bounded UTF-8 JSON view description. The host parses it and renders trusted native/web UI; it never interprets guest text as HTML. |
 | `frame_submit` | `(ptr: i32, width: i32, height: i32, stride: i32) -> ()` | Submit a top-left-origin RGBA8 frame. The host validates dimensions, stride, byte range, and resource budgets before display. |
+| `network_request` | `(ptr: i32, len: i32) -> i32` | Browser-profile extension: queue bounded `mycelium.network-request.v0` JSON and return `0` when queued. A later `network_response` event carries status and bounded UTF-8 body. Available only for signed `network_egress` origins explicitly approved by the user; the native reference host rejects this capability and import. |
 
-A host may implement only a subset and must reject modules that import unavailable functions. UI and frame output are alternative presentation modes; a guest must not assume both are available unless the target profile declares them.
+A host may implement only a subset and must reject modules that import unavailable functions. UI and frame output are alternative presentation modes; a guest must not assume both are available unless the target profile declares them. The browser network extension requires a `network_egress` capability in the verified release, user consent to its exact origins on each launch, and the complete guest event-export group. The native reference host rejects the capability and this import.
 
 ## Structured UI JSON
 
@@ -60,6 +61,10 @@ The schema is `schema/ui-v0.schema.json`. Omitted `input_type`, `disabled`, and 
 
 The proposed event schema is `schema/event-v0.schema.json`. Every event has `abi: mycelium.event.v0` and one of the versioned types in that schema: button activation, input change, pointer, key, text input, or lifecycle. Button/input target IDs must refer to the current UI and the expected enabled control type; hosts reject stale or mismatched targets. Pointer coordinates are unsigned 16-bit normalized viewport coordinates (0 is left/top; 65535 is right/bottom); pointer IDs are host-local. `button` and `buttons` use the DOM PointerEvent convention (`button`: -1 none, 0 primary, 1 auxiliary, 2 secondary, 3 back, 4 forward; `buttons` is the corresponding bitmask). `key.code` follows the `KeyboardEvent.code` naming convention, and modifiers are explicit booleans. Host-specific inputs must be normalized into these forms, bounded by size/rate limits, and delivered only through the complete event-delivery export group. The host serializes an event as UTF-8 JSON, asks `mycelium_alloc` for guest memory, writes the bounded bytes, calls `mycelium_event(ptr, len)`, then calls `mycelium_dealloc(ptr, len)`. These schemas are proposals; conformance tests are required before ABI v0 is stable.
 
+## Browser-profile HTTPS request extension
+
+`network_request` accepts UTF-8 JSON conforming to `schema/network-request-v0.schema.json`. `url` must use HTTPS and match an exact origin in the signed `network_egress` capability; only GET and POST are supported, with POST bodies treated as JSON text and an optional explicitly app-supplied Bearer header. A return value of zero means only that the request was queued. The host later delivers a `network_response` event conforming to `schema/event-v0.schema.json`; status zero means the browser could not complete the request, while HTTP status codes and bounded response text are returned otherwise. Requests omit cookies and other ambient credentials, require CORS, reject redirects, and are capped at 64 KiB request body / 2 KiB response text, four in-flight requests, 30 requests per minute, and five seconds per request. The browser profile rejects local/IP-literal hostname forms and request URLs whose origin is not exactly authorized; browser DNS resolution and PNA behavior are not a reliable private-network boundary. This extension is browser-only and remains experimental; native hosts may reject it.
+
 ## Framebuffer rules
 
 - Pixel format: RGBA8, top-left origin, rows in increasing y order.
@@ -69,7 +74,7 @@ The proposed event schema is `schema/event-v0.schema.json`. Every event has `abi
 
 ## Capabilities and network
 
-A release may declare capabilities, but declaration is only a request. The host must deny unsupported or ungranted requests. The current Rust reference host rejects releases declaring either `network_egress` or `local_storage` before guest execution. This ABI proposal does not yet define a network import, persistent storage import, device/sensor access, or payment API. In particular, a food-delivery app's HTTPS backend requires a separately reviewed, scoped network capability; it must not inherit ambient browser or native networking by accident.
+A release may declare capabilities, but declaration is only a request. The host must deny unsupported or ungranted requests. The native Rust reference host rejects both `network_egress` and `local_storage` before guest execution. The experimental browser profile supports a narrow network extension: it prompts on every launch, accepts only the exact signed HTTPS origins with non-local hostname syntax, omits cookies/ambient credentials, uses browser CORS, rejects redirects, restricts methods to GET/POST and content type to JSON, caps request/response sizes, timeout, concurrency, and request rate, and delivers responses through `network_response` events. These are prototype controls, not a production security boundary; browser DNS resolution, CORS policy, and publisher-supplied request bodies remain relevant risks. Persistent storage, device/sensor access, and payment APIs remain unsupported. The machine-readable request schema is `schema/network-request-v0.schema.json`.
 
 ## Resource and failure behavior
 

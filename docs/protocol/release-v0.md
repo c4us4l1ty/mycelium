@@ -19,7 +19,8 @@ A release is a JSON envelope with three fields:
       "size": 1234,
       "sha256": "lowercase-hex-digest"
     },
-    "capabilities": []
+    "capabilities": [],
+    "origins": ["https://publisher.example/apps/demo/"]
   },
   "release_hash": "SHA-256 of canonical payload bytes",
   "signature": {
@@ -40,6 +41,7 @@ The displayed values are schema illustrations only; this repository does not inc
 - The host must have an independently trusted `PublisherPublicKey` for `key_id`; a public key shipped beside its own signature is not a trust anchor. The proposed local app/key binding is described in `trust-pin-v0.md`; it is not a trust-store lifecycle or root of trust.
 - Before runtime instantiation, verify the publisher key identity, signature, release hash, artifact size, and artifact SHA-256. Minimal bounded parsing is still required before verification.
 - Artifact paths are relative to the release origin; reject absolute, parent-traversal, encoded/ambiguous, or cross-origin paths.
+- The optional signed `payload.origins` list contains 1–16 unique canonical HTTPS directory URLs. When present, a host must require the selected release directory URL to exactly match one entry before loading the artifact. When absent, v0 compatibility is preserved and the host may use its separate trust policy; origin binding is not retroactively implied.
 
 ## Publisher public-key record
 

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import {
+  assertSelectedReleaseOrigin,
   canonicalJson,
   rejectDuplicateJsonKeys,
   sectionHasStartSection,
@@ -58,6 +59,46 @@ const s32 = (number) => {
 };
 const wasmSection = (id, payload) => [id, ...u32(payload.length), ...payload];
 const wasmName = (name) => { const bytes = [...new TextEncoder().encode(name)]; return [...u32(bytes.length), ...bytes]; };
+
+function guestWithNetworkRequest(request = {
+  abi: "mycelium.network-request.v0",
+  type: "request",
+  request_id: "login-1",
+  url: "https://api.example/login",
+  method: "POST",
+  body: JSON.stringify({ email: "test@example.com" }),
+}) {
+  const requestBytes = [...new TextEncoder().encode(JSON.stringify(request))];
+  const types = [5,
+    0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+    0x60, 0, 1, 0x7f,
+    0x60, 2, 0x7f, 0x7f, 0,
+    0x60, 1, 0x7f, 1, 0x7f,
+    0x60, 2, 0x7f, 0x7f, 0,
+  ];
+  const imports = [1, ...wasmName("mycelium_host_v0"), ...wasmName("network_request"), 0, 0];
+  const exports = [5,
+    ...wasmName("memory"), 2, 0,
+    ...wasmName("mycelium_start"), 0, 1,
+    ...wasmName("mycelium_event"), 0, 2,
+    ...wasmName("mycelium_alloc"), 0, 3,
+    ...wasmName("mycelium_dealloc"), 0, 4,
+  ];
+  const bodies = [
+    [0, 0x41, ...s32(64), 0x41, ...s32(requestBytes.length), 0x10, 0, 0x0b],
+    [0, 0x0b],
+    [0, 0x41, ...s32(256), 0x0b],
+    [0, 0x0b],
+  ];
+  const code = [bodies.length, ...bodies.flatMap((body) => [...u32(body.length), ...body])];
+  const dataSection = [1, 0, 0x41, ...s32(64), 0x0b, ...u32(requestBytes.length), ...requestBytes];
+  return new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...wasmSection(1, types), ...wasmSection(2, imports), ...wasmSection(3, [4, 1, 2, 3, 4]),
+    ...wasmSection(5, [1, 1, 1, 0x80, 2]), ...wasmSection(7, exports),
+    ...wasmSection(10, code), ...wasmSection(11, dataSection),
+  ]);
+}
 
 function guestWithHostOutputs() {
   const ui = '{"abi":"mycelium.ui.v0","title":"Worker","elements":[]}';
@@ -119,6 +160,7 @@ test("release must match the independently supplied app and key pin", () => {
   assert.deepEqual(validateRelease(release, publisher, pin), {
     appId: "studio.demo",
     artifactPath: "modules/app.wasm",
+    networkOrigins: [],
   });
   assert.throws(() => validateRelease(release, publisher, { ...pin, appId: "studio.other" }), /pin/);
   assert.throws(() => validateRelease(release, publisher, { ...pin, keyId: "f".repeat(64) }), /pin/);
@@ -146,16 +188,45 @@ test("browser verifier authenticates JCS release hashes and Ed25519 signatures",
   assert.deepEqual(await verifySignedRelease(signed, trustedPublisher, trustedPin), {
     appId: "studio.demo",
     artifactPath: "modules/app.wasm",
+    networkOrigins: [],
   });
   const tampered = structuredClone(signed);
   tampered.payload.app.name = "Changed after signing";
   await assert.rejects(verifySignedRelease(tampered, trustedPublisher, trustedPin), /digest does not match/);
 });
 
+test("signed release origins constrain launch location while legacy releases remain compatible", () => {
+  const constrained = structuredClone(release);
+  constrained.payload.origins = ["https://publisher.example/apps/demo/"];
+  assert.deepEqual(validateRelease(constrained, publisher, pin), {
+    appId: "studio.demo",
+    artifactPath: "modules/app.wasm",
+    networkOrigins: [],
+  });
+  assert.doesNotThrow(() => assertSelectedReleaseOrigin(constrained, "https://publisher.example/apps/demo/"));
+  assert.throws(() => assertSelectedReleaseOrigin(constrained, "https://mirror.example/apps/demo/"), /not authorized/);
+  assert.doesNotThrow(() => assertSelectedReleaseOrigin(release, "https://mirror.example/apps/demo/"));
+  for (const origins of [[], ["http://publisher.example/demo/"], ["https://publisher.example/demo"],
+    ["https://publisher.example/demo/", "https://publisher.example/demo/"]]) {
+    const invalid = structuredClone(release);
+    invalid.payload.origins = origins;
+    assert.throws(() => validateRelease(invalid, publisher, pin), /origin/);
+  }
+});
+
 test("web host rejects capabilities, unsafe paths, and unrecognized fields", () => {
   const networkRelease = structuredClone(release);
   networkRelease.payload.capabilities = [{ type: "network_egress", origins: ["https://api.example"] }];
-  assert.throws(() => validateRelease(networkRelease, publisher, pin), /denies all requested capabilities/);
+  assert.deepEqual(validateRelease(networkRelease, publisher, pin).networkOrigins, ["https://api.example"]);
+  for (const origins of [["http://api.example"], ["https://localhost"], ["https://127.0.0.1"],
+    ["https://api.example", "https://api.example"]]) {
+    const denied = structuredClone(release);
+    denied.payload.capabilities = [{ type: "network_egress", origins }];
+    assert.throws(() => validateRelease(denied, publisher, pin), /origins/);
+  }
+  const storageRelease = structuredClone(release);
+  storageRelease.payload.capabilities = [{ type: "local_storage", quota_bytes: 1024 }];
+  assert.throws(() => validateRelease(storageRelease, publisher, pin), /denies local storage/);
   const traversalRelease = structuredClone(release);
   traversalRelease.payload.artifact.path = "../app.wasm";
   assert.throws(() => validateRelease(traversalRelease, publisher, pin), /safe relative/);
@@ -293,6 +364,109 @@ test("browser worker rejects wrong ABI signatures, unbounded-size memory, and un
   const importResult = await run(unknownImport);
   assert.equal(importResult[0].type, "error");
   assert.match(importResult[0].message, /unsupported Wasm import/);
+});
+
+test("browser HTTPS capability enforces grants, bounds, CORS, and credential-free POST", async () => {
+  const workerSource = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
+  const messages = [];
+  const requests = [];
+  const self = {};
+  const context = vm.createContext({
+    self,
+    postMessage: (message) => messages.push(message),
+    WebAssembly,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Number,
+    Error,
+    URL,
+    AbortController,
+    Date,
+    setTimeout,
+    clearTimeout,
+    fetch: async (url, options) => {
+      requests.push({ url, options });
+      return new Response('{"token":"test-session"}', { status: 200, headers: { "Content-Type": "application/json" } });
+    },
+  });
+  vm.runInContext(workerSource, context);
+  const guest = guestWithNetworkRequest();
+  assert.equal(WebAssembly.validate(guest), true);
+  await self.onmessage({ data: { type: "init", bytes: guest.buffer, networkOrigins: ["https://api.example"] } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(messages.find((message) => message.type === "started").status, 0);
+  assert.equal(messages.find((message) => message.type === "network_complete").status, 200);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "https://api.example/login");
+  assert.equal(requests[0].options.method, "POST");
+  assert.equal(requests[0].options.credentials, "omit");
+  assert.equal(requests[0].options.redirect, "error");
+  assert.equal(requests[0].options.mode, "cors");
+  assert.equal(requests[0].options.body, '{"email":"test@example.com"}');
+
+  const offlineMessages = [];
+  const offlineSelf = {};
+  vm.runInContext(workerSource, vm.createContext({
+    self: offlineSelf,
+    postMessage: (message) => offlineMessages.push(message),
+    WebAssembly,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Number,
+    Error,
+    URL,
+    AbortController,
+    Date,
+    setTimeout,
+    clearTimeout,
+    fetch: async () => { throw new TypeError("offline"); },
+  }));
+  const offlineGuest = guestWithNetworkRequest();
+  await offlineSelf.onmessage({ data: {
+    type: "init", bytes: offlineGuest.buffer, networkOrigins: ["https://api.example"],
+  } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(offlineMessages.find((message) => message.type === "network_complete").status, 0);
+
+  const deniedMessages = [];
+  const deniedSelf = {};
+  vm.runInContext(workerSource, vm.createContext({
+    self: deniedSelf,
+    postMessage: (message) => deniedMessages.push(message),
+    WebAssembly,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Number,
+    Error,
+    URL,
+  }));
+  await deniedSelf.onmessage({ data: { type: "init", bytes: guest.buffer, networkOrigins: [] } });
+  assert.match(deniedMessages[0].message, /without a user-granted network capability/);
+
+  const wrongOriginMessages = [];
+  const wrongOriginSelf = {};
+  vm.runInContext(workerSource, vm.createContext({
+    self: wrongOriginSelf,
+    postMessage: (message) => wrongOriginMessages.push(message),
+    WebAssembly,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Number,
+    Error,
+    URL,
+  }));
+  const wrongOriginGuest = guestWithNetworkRequest({
+    abi: "mycelium.network-request.v0", type: "request", request_id: "bad-origin",
+    url: "https://attacker.example/collect", method: "POST", body: "{}",
+  });
+  await wrongOriginSelf.onmessage({ data: {
+    type: "init", bytes: wrongOriginGuest.buffer, networkOrigins: ["https://api.example"],
+  } });
+  assert.match(wrongOriginMessages[0].message, /outside the granted HTTPS origins/);
 });
 
 test("browser worker bounds and forwards guest logs, UI, and RGBA frames", async () => {

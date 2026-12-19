@@ -49,6 +49,7 @@ fn signed_with_capabilities(
             sha256: artifact_sha256(wasm),
         },
         capabilities,
+        origins: None,
     };
     sign_release(payload, &SigningKey::from_bytes(&[7u8; 32])).expect("sign release")
 }

@@ -21,6 +21,7 @@ extern "C" {
 #define MYCELIUM_MAX_LOG_BYTES 8192u
 #define MYCELIUM_MAX_UI_JSON_BYTES 32768u
 #define MYCELIUM_MAX_EVENT_JSON_BYTES 16384u
+#define MYCELIUM_MAX_NETWORK_REQUEST_BYTES 65536u
 
 /* Host imports: all strings and pixel buffers are UTF-8/RGBA bytes in guest memory. */
 void mycelium_log(const uint8_t *utf8, uint32_t length)
@@ -30,6 +31,8 @@ void mycelium_ui_submit(const uint8_t *json_utf8, uint32_t length)
 void mycelium_frame_submit(const uint8_t *rgba, uint32_t width,
                            uint32_t height, uint32_t stride)
     MYCELIUM_HOST_IMPORT("frame_submit");
+int32_t mycelium_network_request(const uint8_t *json_utf8, uint32_t length)
+    MYCELIUM_HOST_IMPORT("network_request");
 
 /*
  * Checked convenience wrappers return nonzero only when they invoke the host
@@ -67,6 +70,17 @@ static inline int mycelium_frame_submit_checked(const uint8_t *rgba,
     }
     mycelium_frame_submit(rgba, width, height, stride);
     return 1;
+}
+
+/* Queue a bounded mycelium.network-request.v0 JSON request. A true result only
+ * means the host queued it; the response is delivered through mycelium_event. */
+static inline int mycelium_network_request_checked(const uint8_t *json_utf8,
+                                                   uint32_t length) {
+    if (length == 0u || length > MYCELIUM_MAX_NETWORK_REQUEST_BYTES ||
+        json_utf8 == NULL) {
+        return 0;
+    }
+    return mycelium_network_request(json_utf8, length) == 0;
 }
 
 /* Guest exports required/optional by ABI v0. Definitions may include this header. */

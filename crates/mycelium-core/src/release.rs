@@ -49,6 +49,10 @@ pub struct ReleasePayload {
     pub target: String,
     pub artifact: ArtifactDescriptor,
     pub capabilities: Vec<CapabilityRequest>,
+    /// Optional publisher-controlled HTTPS release directories covered by this signature.
+    /// `None` preserves verification of legacy v0 descriptors that predate origin binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origins: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +225,32 @@ impl ReleasePayload {
             return Err(ReleaseError::Invalid(
                 "artifact SHA-256 must be 64 lowercase hexadecimal characters".into(),
             ));
+        }
+        if let Some(origins) = &self.origins {
+            if origins.is_empty() || origins.len() > 16 {
+                return Err(ReleaseError::Invalid(
+                    "release origins must contain 1–16 HTTPS directory URLs".into(),
+                ));
+            }
+            for (index, origin) in origins.iter().enumerate() {
+                let parsed = url::Url::parse(origin).map_err(|_| {
+                    ReleaseError::Invalid("release origin is not a valid absolute URL".into())
+                })?;
+                if parsed.scheme() != "https"
+                    || parsed.host_str().is_none()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                    || !parsed.path().ends_with('/')
+                    || parsed.as_str() != origin.as_str()
+                    || origins[..index].iter().any(|previous| previous == origin)
+                {
+                    return Err(ReleaseError::Invalid(
+                        "release origins must be unique canonical HTTPS directory URLs without credentials, query, or fragment".into(),
+                    ));
+                }
+            }
         }
         for capability in &self.capabilities {
             match capability {
@@ -760,6 +790,7 @@ mod tests {
                 sha256: "a".repeat(64),
             },
             capabilities: vec![],
+            origins: None,
         }
     }
 
@@ -807,6 +838,46 @@ mod tests {
             ReleaseVersionState::from_verified_release(&release),
             Err(ReleaseError::InvalidReleaseVersion)
         ));
+    }
+
+    #[test]
+    fn release_origins_are_optional_and_must_be_unique_canonical_https_directories() {
+        let mut release_payload = payload();
+        assert!(release_payload.validate().is_ok());
+        release_payload.origins = Some(vec!["https://publisher.example/apps/demo/".into()]);
+        assert!(release_payload.validate().is_ok());
+
+        for invalid in [
+            vec![],
+            vec!["http://publisher.example/apps/demo/".into()],
+            vec!["https://publisher.example/apps/demo".into()],
+            vec!["https://user@publisher.example/apps/demo/".into()],
+            vec!["https://publisher.example/apps/demo/?version=1".into()],
+            vec!["https://publisher.example/apps/demo/#fragment".into()],
+            vec![
+                "https://publisher.example/apps/demo/".into(),
+                "https://publisher.example/apps/demo/".into(),
+            ],
+        ] {
+            let mut release_payload = payload();
+            release_payload.origins = Some(invalid);
+            assert!(release_payload.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_release_payload_without_origins_still_deserializes_and_verifies() {
+        let mut value = serde_json::to_value(payload()).unwrap();
+        value.as_object_mut().unwrap().remove("origins");
+        let legacy: ReleasePayload = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.origins, None);
+        let (release, key) = sign_release(legacy, &SigningKey::from_bytes(&[7u8; 32])).unwrap();
+        verify_release(&release, &key).unwrap();
+        assert!(!serde_json::to_value(release.payload)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("origins"));
     }
 
     #[test]

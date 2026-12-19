@@ -602,6 +602,7 @@ mod tests {
                     sha256: artifact_sha256(wasm),
                 },
                 capabilities: Vec::<CapabilityRequest>::new(),
+                origins: None,
             },
             key,
         )

@@ -41,11 +41,12 @@ function assertUnicodeScalars(value) {
   }
 }
 
-function exactKeys(object, required, label) {
+function exactKeys(object, required, label, optional = []) {
   if (!object || typeof object !== "object" || Array.isArray(object)) throw new Error(`${label} must be an object`);
   const got = Object.keys(object).sort();
-  const want = [...required].sort();
-  if (got.length !== want.length || got.some((key, i) => key !== want[i])) {
+  const requiredSorted = [...required].sort();
+  const allowed = new Set([...required, ...optional]);
+  if (requiredSorted.some((key) => !Object.hasOwn(object, key)) || got.some((key) => !allowed.has(key))) {
     throw new Error(`${label} has missing or unknown fields`);
   }
 }
@@ -117,13 +118,18 @@ export function rejectDuplicateJsonKeys(text) {
   if (offset !== text.length) throw new Error("trailing data after JSON value");
 }
 
+function isLocalOrIpHost(hostname) {
+  return hostname.startsWith("[") || /^\d+(?:\.\d+){3}$/.test(hostname) || hostname === "localhost" ||
+    hostname.endsWith(".localhost") || hostname.endsWith(".local") || hostname.endsWith(".internal");
+}
+
 function validHex(value, length) {
   return typeof value === "string" && value.length === length && /^[0-9a-f]+$/.test(value);
 }
 
 export function validateRelease(release, publisher, pin) {
   exactKeys(release, ["payload", "release_hash", "signature"], "release");
-  exactKeys(release.payload, ["format", "app", "abi", "target", "artifact", "capabilities"], "release payload");
+  exactKeys(release.payload, ["format", "app", "abi", "target", "artifact", "capabilities"], "release payload", ["origins"]);
   exactKeys(release.payload.app, ["id", "name", "version"], "app identity");
   exactKeys(release.payload.artifact, ["path", "media_type", "size", "sha256"], "artifact descriptor");
   exactKeys(release.signature, ["algorithm", "key_id", "value"], "signature");
@@ -148,7 +154,43 @@ export function validateRelease(release, publisher, pin) {
     throw new Error("artifact descriptor is invalid or over the size limit");
   }
   if (!Array.isArray(payload.capabilities) || payload.capabilities.length > 64) throw new Error("capability manifest is invalid");
-  if (payload.capabilities.length !== 0) throw new Error("this web-host profile denies all requested capabilities");
+  const networkOrigins = [];
+  for (const capability of payload.capabilities) {
+    if (!capability || typeof capability !== "object" || Array.isArray(capability)) throw new Error("capability request is invalid");
+    if (capability.type === "network_egress") {
+      exactKeys(capability, ["type", "origins"], "network capability");
+      if (!Array.isArray(capability.origins) || capability.origins.length < 1 || capability.origins.length > 64) {
+        throw new Error("network capability must list 1–64 exact HTTPS origins");
+      }
+      for (const value of capability.origins) {
+        let parsed;
+        try { parsed = new URL(value); } catch { throw new Error("network capability origin is invalid"); }
+        if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password || parsed.pathname !== "/" ||
+            parsed.search || parsed.hash || parsed.origin !== value || isLocalOrIpHost(parsed.hostname) || networkOrigins.includes(value)) {
+          throw new Error("network capability origins must be unique canonical public HTTPS origins");
+        }
+        networkOrigins.push(value);
+      }
+    } else {
+      throw new Error("this web-host profile denies local storage and unknown capabilities");
+    }
+  }
+  if (payload.origins !== undefined) {
+    if (!Array.isArray(payload.origins) || payload.origins.length < 1 || payload.origins.length > 16) {
+      throw new Error("signed release origins must contain 1–16 HTTPS directory URLs");
+    }
+    const seenOrigins = new Set();
+    for (const value of payload.origins) {
+      if (typeof value !== "string") throw new Error("signed release origin is invalid");
+      let parsed;
+      try { parsed = new URL(value); } catch { throw new Error("signed release origin is invalid"); }
+      if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password ||
+          parsed.search || parsed.hash || !parsed.pathname.endsWith("/") || parsed.href !== value || seenOrigins.has(value)) {
+        throw new Error("signed release origins must be unique canonical HTTPS directory URLs");
+      }
+      seenOrigins.add(value);
+    }
+  }
 
   if (release.signature.algorithm !== "Ed25519" || !validHex(release.signature.value, 128) ||
       !validHex(release.release_hash, 64) || !validHex(release.signature.key_id, 64)) {
@@ -162,7 +204,14 @@ export function validateRelease(release, publisher, pin) {
   if (!pin || pin.appId !== appId || pin.keyId !== publisher.key_id) {
     throw new Error("release does not match the independently supplied app/key pin");
   }
-  return { appId, artifactPath: path };
+  return { appId, artifactPath: path, networkOrigins };
+}
+
+export function assertSelectedReleaseOrigin(release, selectedOrigin) {
+  const canonicalSelected = new URL(selectedOrigin).href;
+  if (release.payload.origins && !release.payload.origins.includes(canonicalSelected)) {
+    throw new Error("selected release origin is not authorized by the signed descriptor");
+  }
 }
 
 export async function verifySignedRelease(release, publisher, pin) {
@@ -248,7 +297,8 @@ async function verifyAndLoad(originText, pin, signal) {
     release = JSON.parse(releaseText);
     publisher = JSON.parse(keyText);
   } catch (error) { throw new Error(`invalid release JSON: ${error.message}`); }
-  const { artifactPath } = await verifySignedRelease(release, publisher, pin);
+  const { artifactPath, networkOrigins } = await verifySignedRelease(release, publisher, pin);
+  assertSelectedReleaseOrigin(release, origin.href);
 
   const artifactUrl = new URL(artifactPath.split("/").map(encodeURIComponent).join("/"), origin);
   if (artifactUrl.origin !== origin.origin || !artifactUrl.pathname.startsWith(origin.pathname)) {
@@ -259,7 +309,7 @@ async function verifyAndLoad(originText, pin, signal) {
   const artifactHash = new Uint8Array(await crypto.subtle.digest("SHA-256", artifact));
   const artifactHashHex = [...artifactHash].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   if (artifactHashHex !== release.payload.artifact.sha256) throw new Error("artifact digest does not match signed descriptor");
-  return { release, artifact };
+  return { release, artifact, networkOrigins };
 }
 
 export function sectionHasStartSection(wasm) {
@@ -390,6 +440,24 @@ function renderFrame(message) {
   canvas.hidden = false;
 }
 
+function requestNetworkConsent(app, origins) {
+  const dialog = document.querySelector("#network-consent");
+  const description = document.querySelector("#network-consent-description");
+  const list = document.querySelector("#network-consent-origins");
+  if (!dialog || typeof dialog.showModal !== "function") return Promise.resolve(false);
+  description.textContent = `${app.name} (${app.id}) requests HTTPS access to these signed origins. Consent applies only to this launch.`;
+  list.replaceChildren(...origins.map((origin) => {
+    const item = document.createElement("li");
+    item.textContent = origin;
+    return item;
+  }));
+  dialog.returnValue = "deny";
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "allow"), { once: true });
+    dialog.showModal();
+  });
+}
+
 async function launch(origin, pin) {
   if (typeof Worker === "undefined" || !globalThis.crypto?.subtle) throw new Error("this browser lacks required Worker or WebCrypto support");
   const controller = new AbortController();
@@ -397,6 +465,10 @@ async function launch(origin, pin) {
   let verified;
   try { verified = await verifyAndLoad(origin, pin, controller.signal); }
   finally { clearTimeout(timeout); }
+  if (verified.networkOrigins.length > 0 &&
+      !await requestNetworkConsent(verified.release.payload.app, verified.networkOrigins)) {
+    throw new Error("network capability was not granted; app launch cancelled");
+  }
   if (sectionHasStartSection(verified.artifact)) throw new Error("ABI v0 modules must not contain an implicit Wasm start section");
   setStatus(`Verified ${verified.release.payload.app.id}@${verified.release.payload.app.version}; loading guest locally…`);
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module", name: "mycelium-guest" });
@@ -440,6 +512,11 @@ async function launch(origin, pin) {
     } else if (message.type === "frame") {
       try { renderFrame(message); }
       catch (error) { worker.terminate(); setStatus(error.message, "error"); }
+    } else if (message.type === "network_callback_start") {
+      armCallTimeout();
+    } else if (message.type === "network_complete") {
+      clearTimeout(callTimer);
+      console.info("Mycelium HTTPS request completed with status:", message.status);
     } else if (message.type === "log") {
       console.info("Mycelium guest:", message.text);
     } else if (message.type === "error") {
@@ -451,7 +528,7 @@ async function launch(origin, pin) {
   worker.onerror = () => { clearTimeout(callTimer); setStatus("Guest worker failed; it has been stopped.", "error"); };
   worker.onmessageerror = () => { clearTimeout(callTimer); worker.terminate(); setStatus("Guest worker sent an unreadable message.", "error"); };
   const guestBytes = verified.artifact;
-  worker.postMessage({ type: "init", bytes: guestBytes.buffer }, [guestBytes.buffer]);
+  worker.postMessage({ type: "init", bytes: guestBytes.buffer, networkOrigins: verified.networkOrigins }, [guestBytes.buffer]);
   armCallTimeout();
   return worker;
 }

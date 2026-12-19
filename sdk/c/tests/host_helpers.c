@@ -7,6 +7,7 @@
 static unsigned log_calls;
 static unsigned ui_calls;
 static unsigned frame_calls;
+static unsigned network_calls;
 
 void mycelium_log(const uint8_t *utf8, uint32_t length) {
     (void)utf8;
@@ -27,6 +28,13 @@ void mycelium_frame_submit(const uint8_t *rgba, uint32_t width,
     (void)height;
     (void)stride;
     ++frame_calls;
+}
+
+int32_t mycelium_network_request(const uint8_t *json_utf8, uint32_t length) {
+    (void)json_utf8;
+    (void)length;
+    ++network_calls;
+    return 0;
 }
 
 int main(void) {
@@ -52,6 +60,13 @@ int main(void) {
     assert(!mycelium_frame_submit_checked(&byte, 1u, 2u, UINT32_MAX));
     assert(!mycelium_frame_submit_checked(NULL, 1u, 1u, 4u));
     assert(frame_calls == 1u);
+
+    assert(mycelium_network_request_checked(&byte, 1u));
+    assert(network_calls == 1u);
+    assert(!mycelium_network_request_checked(&byte, MYCELIUM_MAX_NETWORK_REQUEST_BYTES + 1u));
+    assert(!mycelium_network_request_checked(NULL, 1u));
+    assert(!mycelium_network_request_checked(&byte, 0u));
+    assert(network_calls == 1u);
 
     return 0;
 }

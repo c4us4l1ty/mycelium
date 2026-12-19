@@ -15,6 +15,7 @@ use alloc::{boxed::Box, vec};
 pub const MAX_LOG_BYTES: usize = 8 * 1024;
 pub const MAX_UI_JSON_BYTES: usize = 32 * 1024;
 pub const MAX_EVENT_JSON_BYTES: usize = 16 * 1024;
+pub const MAX_NETWORK_REQUEST_BYTES: usize = 64 * 1024;
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "mycelium_host_v0")]
@@ -25,6 +26,8 @@ extern "C" {
     fn host_ui_submit(ptr: u32, len: u32);
     #[link_name = "frame_submit"]
     fn host_frame_submit(ptr: u32, width: u32, height: u32, stride: u32);
+    #[link_name = "network_request"]
+    fn host_network_request(ptr: u32, len: u32) -> i32;
 }
 
 /// Send bounded UTF-8 diagnostics. Returns true only when the host import is invoked.
@@ -78,6 +81,25 @@ pub fn submit_frame(rgba: &[u8], width: u32, height: u32, stride: u32) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = (rgba, width, height, stride);
+        false
+    }
+}
+
+/// Queue a browser-host HTTPS request encoded as `mycelium.network-request.v0` JSON.
+/// The host returns the result later through `mycelium_event` as a
+/// `network_response` event. This is available only when the signed release
+/// requests `network_egress` and the user grants its declared origins.
+pub fn network_request(request_json: &str) -> bool {
+    if !payload_within_limit(request_json.len(), MAX_NETWORK_REQUEST_BYTES) {
+        return false;
+    }
+    #[cfg(target_arch = "wasm32")]
+    unsafe {
+        host_network_request(request_json.as_ptr() as u32, request_json.len() as u32) == 0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = request_json;
         false
     }
 }
@@ -141,6 +163,18 @@ mod tests {
     }
 
     #[test]
+    fn network_request_payloads_respect_the_byte_ceiling() {
+        assert!(payload_within_limit(
+            MAX_NETWORK_REQUEST_BYTES,
+            MAX_NETWORK_REQUEST_BYTES
+        ));
+        assert!(!payload_within_limit(
+            MAX_NETWORK_REQUEST_BYTES + 1,
+            MAX_NETWORK_REQUEST_BYTES
+        ));
+    }
+
+    #[test]
     fn event_allocator_rejects_zero_and_oversized_requests() {
         assert!(!event_allocation_allowed(0));
         assert!(event_allocation_allowed(1));
@@ -165,5 +199,6 @@ mod tests {
         assert!(!log("local test"));
         assert!(!submit_ui("{}"));
         assert!(!submit_frame(&[0; 4], 1, 1, 4));
+        assert!(!network_request("{}"));
     }
 }

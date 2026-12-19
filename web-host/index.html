@@ -29,12 +29,24 @@
       <p class="hint">Enter the app ID and key fingerprint from a source independent of the release directory. Do not trust a key merely because it was downloaded beside the app.</p>
     </form>
     <section id="status" role="status" aria-live="polite">No app is running.</section>
+    <dialog id="network-consent" aria-labelledby="network-consent-title">
+      <form method="dialog">
+        <h2 id="network-consent-title">Network access request</h2>
+        <p id="network-consent-description"></p>
+        <ul id="network-consent-origins"></ul>
+        <p>Requests omit cookies and ambient credentials, use browser CORS, and reject redirects. The app can still send data in request bodies or explicit Bearer headers.</p>
+        <div class="row">
+          <button type="submit" value="deny">Cancel launch</button>
+          <button type="submit" value="allow">Allow for this launch</button>
+        </div>
+      </form>
+    </dialog>
     <section id="app" aria-label="Guest application" hidden>
       <h2 id="app-title"></h2>
       <div id="app-ui"></div>
       <canvas id="app-frame" hidden aria-label="Guest graphics output"></canvas>
     </section>
-    <footer>Experimental reference implementation. Network and persistent storage capabilities are not available. Browser workers and Wasm are not a production security boundary.</footer>
+    <footer>Experimental reference implementation. Scoped, credential-free HTTPS requests are an opt-in browser capability; persistent storage is unavailable. Browser workers and Wasm are not a production security boundary.</footer>
   </main>
   <script type="module" src="host.js"></script>
 </body>

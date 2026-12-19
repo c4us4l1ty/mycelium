@@ -263,6 +263,8 @@ struct ProjectConfig {
     artifact: String,
     publisher_key: String,
     capabilities: Vec<CapabilityRequest>,
+    #[serde(default)]
+    release_origins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,6 +318,7 @@ fn init(args: InitArgs) -> Result<()> {
         artifact: args.artifact,
         publisher_key: ".mycelium/publisher.key".into(),
         capabilities: vec![],
+        release_origins: vec![],
     };
     let path = root.join(args.config);
     if path.exists() {
@@ -408,6 +411,7 @@ fn build(args: BuildArgs) -> Result<()> {
             sha256: artifact_sha256(&wasm),
         },
         capabilities: config.capabilities,
+        origins: (!config.release_origins.is_empty()).then_some(config.release_origins),
     };
     let (release, public_key) = sign_release(payload, &signing_key)?;
     let output = if args.out.is_absolute() {
@@ -448,6 +452,10 @@ fn publish(args: PublishArgs) -> Result<()> {
     )?;
     verify_release(&release, &public_key)
         .context("checking release signature and publisher-key self-consistency")?;
+    if let Some(selected_origin) = &origin {
+        ensure_release_origin_allowed(&release, selected_origin)
+            .context("checking signed release origin before publication")?;
+    }
     let artifact_path = source.join(&release.payload.artifact.path);
     let artifact = read_bounded(&artifact_path, MAX_WASM_ARTIFACT_BYTES)
         .with_context(|| format!("reading artifact {}", artifact_path.display()))?;
@@ -568,6 +576,7 @@ fn stage_remote_release(origin: &str, args: &RunArgs) -> Result<PreparedRunInput
     let release: mycelium_core::SignedRelease = serde_json::from_slice(&release_bytes)
         .context("parsing remote signed release descriptor")?;
     release.payload.validate()?;
+    ensure_release_origin_allowed(&release, &base)?;
 
     let key_bytes = match args.key.as_deref() {
         Some(path) => read_bounded(path, MAX_PUBLISHER_KEY_RECORD_BYTES)
@@ -631,6 +640,18 @@ fn verify_remote_trust(
             .context("loading OS-backed trust state before remote artifact fetch")?
             .context("no OS-backed trust state initialized for remote app")?;
         verify_trust_state_release(release, &state, public_key)?;
+    }
+    Ok(())
+}
+
+fn ensure_release_origin_allowed(
+    release: &mycelium_core::SignedRelease,
+    selected: &Url,
+) -> Result<()> {
+    if let Some(allowed_origins) = &release.payload.origins {
+        if !allowed_origins.iter().any(|allowed| allowed == selected.as_str()) {
+            bail!("selected release origin is not authorized by the signed descriptor");
+        }
     }
     Ok(())
 }
@@ -1091,6 +1112,7 @@ fn validate_project_config(config: &ProjectConfig) -> Result<()> {
             sha256: "0".repeat(64),
         },
         capabilities: config.capabilities.clone(),
+        origins: (!config.release_origins.is_empty()).then_some(config.release_origins.clone()),
     };
     placeholder.validate()?;
     Ok(())
@@ -1475,6 +1497,27 @@ fn publish_release_directory(
 mod tests {
     use super::*;
 
+    fn test_payload() -> ReleasePayload {
+        ReleasePayload {
+            format: RELEASE_FORMAT.into(),
+            app: AppIdentity {
+                id: "studio.demo".into(),
+                name: "Demo".into(),
+                version: "0.1.0".into(),
+            },
+            abi: HOST_ABI.into(),
+            target: "wasm32-unknown-unknown".into(),
+            artifact: ArtifactDescriptor {
+                path: "app.wasm".into(),
+                media_type: "application/wasm".into(),
+                size: 8,
+                sha256: "a".repeat(64),
+            },
+            capabilities: vec![],
+            origins: None,
+        }
+    }
+
     fn run_args(pin: Option<PathBuf>, state: Option<PathBuf>, os_trust_store: bool) -> RunArgs {
         RunArgs {
             release: Some("release dir/release.json".into()),
@@ -1558,6 +1601,21 @@ mod tests {
         assert!(
             forwarded.ends_with(&["--release-state".into(), "state/release-floor.json".into(),])
         );
+    }
+
+    #[test]
+    fn signed_release_origins_allow_only_listed_remote_directories() {
+        let mut payload = test_payload();
+        payload.origins = Some(vec!["https://publisher.example/apps/demo/".into()]);
+        let (release, _) = sign_release(payload, &SigningKey::from_bytes(&[8u8; 32])).unwrap();
+        let selected = parse_https_origin("https://publisher.example/apps/demo").unwrap();
+        assert!(ensure_release_origin_allowed(&release, &selected).is_ok());
+        let mirror = parse_https_origin("https://mirror.example/apps/demo/").unwrap();
+        assert!(ensure_release_origin_allowed(&release, &mirror).is_err());
+
+        let (legacy, _) =
+            sign_release(test_payload(), &SigningKey::from_bytes(&[8u8; 32])).unwrap();
+        assert!(ensure_release_origin_allowed(&legacy, &mirror).is_ok());
     }
 
     #[test]
@@ -1701,6 +1759,7 @@ mod tests {
             artifact: "build/app.wasm".into(),
             publisher_key: ".mycelium/publisher.key".into(),
             capabilities: vec![],
+            release_origins: vec![],
         }
     }
 
@@ -1826,6 +1885,7 @@ mod tests {
                 sha256: artifact_sha256(wasm),
             },
             capabilities: vec![],
+            origins: None,
         };
         let (release, public_key) = sign_release(payload, &key).unwrap();
         let output = dir.join("release");
@@ -1867,6 +1927,7 @@ mod tests {
                 sha256: artifact_sha256(wasm),
             },
             capabilities: vec![],
+            origins: Some(vec!["https://publisher.example/apps/test/v0.1.0/".into()]),
         };
         let (release, public_key) = sign_release(payload, &signing_key).unwrap();
         publish_release_directory(&source, wasm, &release, &public_key).unwrap();
@@ -1877,6 +1938,12 @@ mod tests {
             origin: Some("https://publisher.example/apps/test/v0.1.0".into()),
         })
         .unwrap();
+        assert!(publish(PublishArgs {
+            release_dir: source.clone(),
+            destination: dir.join("wrong-origin"),
+            origin: Some("https://mirror.example/apps/test/v0.1.0/".into()),
+        })
+        .is_err());
         assert_eq!(
             fs::read(destination.join("modules/app.wasm")).unwrap(),
             wasm
@@ -1922,6 +1989,7 @@ mod tests {
                         sha256: artifact_sha256(wasm),
                     },
                     capabilities: vec![],
+                    origins: None,
                 },
                 &signing_key,
             )
@@ -2141,6 +2209,20 @@ mod tests {
         config.publisher_key = "../../outside.key".into();
         assert!(validate_project_config(&config).is_err());
         config.publisher_key = "/absolute/private.key".into();
+        assert!(validate_project_config(&config).is_err());
+    }
+
+    #[test]
+    fn project_release_origins_are_validated_before_building() {
+        let mut config = valid_project_config();
+        config.release_origins = vec!["https://publisher.example/apps/demo/".into()];
+        assert!(validate_project_config(&config).is_ok());
+        config.release_origins = vec!["http://publisher.example/apps/demo/".into()];
+        assert!(validate_project_config(&config).is_err());
+        config.release_origins = vec![
+            "https://publisher.example/apps/demo/".into(),
+            "https://publisher.example/apps/demo/".into(),
+        ];
         assert!(validate_project_config(&config).is_err());
     }
 
