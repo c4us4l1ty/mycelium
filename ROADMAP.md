@@ -166,12 +166,12 @@ The weeks are a staged target, not a guarantee. Each phase has an exit gate. If 
 **Bottleneck:** make a portable realization run in genuinely different hosts.
 
 - Add a browser host that can be embedded/invoked from a developer-controlled website or app-specific subdomain as well as tested standalone. Support non-HTML guest app logic only through a tested compiler/runtime and Mycelium UI/host ABI; validate origin isolation, HTTPS, CSP, CORS, permissions, and safe loading. Check local-file restrictions and document a `serve` path.
-- Add a PDF emitter only for capabilities that the tested PDF reader can support. Test the actual selected PDF engine and an offline USB workflow; initial output is static/offline and must not silently embed arbitrary raw JavaScript, external navigation, or executable polyglots.
-- Build a target/capability compatibility report: e.g. an offline game can be emitted to PDF; an app requiring HTTPS or GPS cannot unless a specific host supplies those capabilities.
+- Treat PDF/media as an inert receipt or explicit handoff only: no embedded guest, Python/C/C++ payload, raw JavaScript, external actions, or executable polyglot. Do not implement PDF execution in the initial product. Any future PDF-reader-specific runtime needs a separate threat model, design review, and exact-reader security test before it is considered.
+- Build a target/capability compatibility report: a static release receipt can be rendered as PDF; a game or app requiring code execution, HTTPS, or GPS cannot run inside the inert PDF profile.
 - Add conformance and negative security tests for native and browser hosts; test permission denial, origin boundaries, package parsing, resource exhaustion, and capability differences. For any network proxy, exercise IPv4/IPv6 loopback/private/link-local/metadata denial, DNS rebinding, redirects, retries, and proxy paths, plus explicit scoped intranet exceptions. Record host-specific controls and limitations rather than promising byte-for-byte identical behavior where impossible.
 - Publish separate, tested capability/security matrices for native, browser, and PDF; a PDF/media target defaults to no privileged capabilities and inherits no native-host security claims.
 
-**Exit gate:** a C/C++ game fixture runs in native and browser hosts and, if the tested PDF route is viable, as an offline PDF; the PDF target refuses unsupported capabilities. Produce instructions so the developer can later try Mycelium against their own projects.
+**Exit gate:** a C/C++ game fixture runs in native and browser hosts. If the project emits a PDF, it is an inert receipt/handoff and never a guest execution target. Produce instructions so the developer can later try Mycelium against their own projects.
 
 ### Phase 3 — Weeks 7–10: developer publishing and app-store-optional launch
 
