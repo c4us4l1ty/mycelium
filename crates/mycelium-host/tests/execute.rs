@@ -200,7 +200,10 @@ fn c_sdk_framebuffer_fixture_runs_and_moves_through_the_reference_host() {
     let initial = startup.frame.expect("C fixture submits its initial frame");
     assert_eq!((initial.width, initial.height, initial.stride), (8, 8, 32));
     let initial_pixel = (4 * 8 + 3) * 4;
-    assert_eq!(&initial.rgba[initial_pixel..initial_pixel + 4], &[24, 128, 220, 255]);
+    assert_eq!(
+        &initial.rgba[initial_pixel..initial_pixel + 4],
+        &[24, 128, 220, 255]
+    );
 
     let event = r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"move-right"}"#;
     let moved = execute_release_with_events(

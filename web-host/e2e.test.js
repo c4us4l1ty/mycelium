@@ -587,14 +587,14 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     if (process.env.MYCELIUM_C_FIXTURE_WASM) {
       const cArtifact = readFileSync(process.env.MYCELIUM_C_FIXTURE_WASM);
       publishNextArtifact(cArtifact);
-      publishNextRelease("0.5.0");
+      publishNextRelease("0.4.0");
       const cPage = await context.newPage();
       await cPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
       await cPage.locator("#key-id").fill(keyId);
       await cPage.locator("#launch").click();
       await cPage.locator("#network-consent").waitFor({ state: "visible" });
       await cPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
-      await cPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.5.0"));
+      await cPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.4.0"));
       await cPage.locator("#app-frame").waitFor({ state: "visible" });
       const canvasPixel = (x, y) => cPage.locator("#app-frame").evaluate((canvas, point) =>
         Array.from(canvas.getContext("2d").getImageData(point.x, point.y, 1, 1).data), { x, y });
@@ -613,7 +613,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     if (process.env.MYCELIUM_RUST_FIXTURE_WASM) {
       const rustArtifact = readFileSync(process.env.MYCELIUM_RUST_FIXTURE_WASM);
       publishNextArtifact(rustArtifact);
-      publishNextRelease("0.4.0");
+      publishNextRelease("0.5.0");
       const rustPage = await context.newPage();
       const rustLogs = [];
       rustPage.on("console", (message) => rustLogs.push(message.text()));
@@ -622,7 +622,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       await rustPage.locator("#launch").click();
       await rustPage.locator("#network-consent").waitFor({ state: "visible" });
       await rustPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
-      await rustPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.4.0"));
+      await rustPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.5.0"));
       await rustPage.waitForFunction(() => document.querySelector("#app-title").textContent === "Rust SDK fixture");
       assert(rustLogs.some((line) => line.includes("Rust guest fixture started")), "Rust SDK fixture must run in Chromium's Wasm engine");
       assert.equal(backendRequests.length, 3, "the Rust ABI fixture has no network import or backend traffic");
