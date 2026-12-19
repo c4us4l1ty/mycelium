@@ -54,6 +54,8 @@ enum Commands {
     Keygen(KeygenArgs),
     /// Run the configured project build and produce a signed release directory.
     Build(BuildArgs),
+    /// Copy a verified release atomically to a local web root or mounted publisher directory.
+    Publish(PublishArgs),
     /// Launch a local release or fetch a direct HTTPS origin through the experimental native host.
     Run(RunArgs),
     /// Verify a signature, supplied publisher key, optional pin, and artifact.
@@ -103,6 +105,19 @@ struct BuildArgs {
     out: PathBuf,
     #[arg(long)]
     key: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct PublishArgs {
+    /// Existing release directory produced by `mycelium build`.
+    #[arg(long, default_value = "dist/mycelium")]
+    release_dir: PathBuf,
+    /// New destination directory on a local web root or mounted publisher storage. Must not exist.
+    #[arg(long)]
+    destination: PathBuf,
+    /// Optional public HTTPS directory URL corresponding to the destination; informational only.
+    #[arg(long)]
+    origin: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -262,6 +277,7 @@ fn main() -> Result<()> {
         Commands::Init(args) => init(args),
         Commands::Keygen(args) => keygen(args),
         Commands::Build(args) => build(args),
+        Commands::Publish(args) => publish(args),
         Commands::Run(args) => run(args),
         Commands::Verify(args) => verify(args),
         Commands::Pin(args) => pin(args),
@@ -409,6 +425,56 @@ fn build(args: BuildArgs) -> Result<()> {
     println!(
         "Publish this directory at a developer-controlled origin; the host loads it when launched."
     );
+    Ok(())
+}
+
+fn publish(args: PublishArgs) -> Result<()> {
+    let origin = args.origin.as_deref().map(parse_https_origin).transpose()?;
+    let source = if args.release_dir.is_absolute() {
+        args.release_dir
+    } else {
+        std::env::current_dir()?.join(args.release_dir)
+    };
+    let release: mycelium_core::SignedRelease = serde_json::from_slice(
+        &read_bounded(&source.join("release.json"), MAX_RELEASE_DESCRIPTOR_BYTES)
+            .context("reading release descriptor from publish directory")?,
+    )?;
+    let public_key: PublisherPublicKey = serde_json::from_slice(
+        &read_bounded(
+            &source.join("publisher.public.json"),
+            MAX_PUBLISHER_KEY_RECORD_BYTES,
+        )
+        .context("reading publisher key from publish directory")?,
+    )?;
+    verify_release(&release, &public_key)
+        .context("checking release signature and publisher-key self-consistency")?;
+    let artifact_path = source.join(&release.payload.artifact.path);
+    let artifact = read_bounded(&artifact_path, MAX_WASM_ARTIFACT_BYTES)
+        .with_context(|| format!("reading artifact {}", artifact_path.display()))?;
+    verify_artifact(&release, &artifact).context("checking signed artifact commitment")?;
+
+    let destination = if args.destination.is_absolute() {
+        args.destination
+    } else {
+        std::env::current_dir()?.join(args.destination)
+    };
+    let published = publish_release_directory(&destination, &artifact, &release, &public_key)?;
+    println!(
+        "Published {}@{} to local directory {}",
+        release.payload.app.id,
+        release.payload.app.version,
+        published.display()
+    );
+    println!(
+        "Release digest: {}; publisher key: {}",
+        release.release_hash, public_key.key_id
+    );
+    if let Some(origin) = origin {
+        println!("Serve this directory at {}", origin);
+        println!("Publication checks passed against the included key; that key's identity still requires independent trust.");
+    } else {
+        println!("Publication checks passed against the included key; that key's identity still requires independent trust.");
+    }
     Ok(())
 }
 
@@ -1371,7 +1437,12 @@ fn publish_release_directory(
     };
 
     let write_result = (|| -> Result<()> {
-        write_new_file(&staging.join("app.wasm"), wasm, 0o644)?;
+        let artifact_path = staging.join(&release.payload.artifact.path);
+        let artifact_parent = artifact_path
+            .parent()
+            .context("artifact path must name a file in the release directory")?;
+        fs::create_dir_all(artifact_parent)?;
+        write_new_file(&artifact_path, wasm, 0o644)?;
         let mut release_bytes = serde_json::to_vec_pretty(release)?;
         release_bytes.push(b'\n');
         write_new_file(&staging.join("release.json"), &release_bytes, 0o644)?;
@@ -1769,6 +1840,61 @@ mod tests {
         assert!(publish_release_directory(&output, b"replacement", &release, &public_key).is_err());
         assert_eq!(fs::read(output.join("release.json")).unwrap(), original);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn publish_command_verifies_release_and_atomically_copies_nested_artifact() {
+        let dir = test_temp_dir("publish-command");
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source");
+        let destination = dir.join("webroot/apps/test/v0.1.0");
+        let wasm = b"publish artifact bytes";
+        let signing_key = SigningKey::from_bytes(&[39u8; 32]);
+        let payload = ReleasePayload {
+            format: RELEASE_FORMAT.into(),
+            app: AppIdentity {
+                id: "publisher.test".into(),
+                name: "Test App".into(),
+                version: "0.1.0".into(),
+            },
+            abi: HOST_ABI.into(),
+            target: "wasm32-unknown-unknown".into(),
+            artifact: ArtifactDescriptor {
+                path: "modules/app.wasm".into(),
+                media_type: "application/wasm".into(),
+                size: wasm.len() as u64,
+                sha256: artifact_sha256(wasm),
+            },
+            capabilities: vec![],
+        };
+        let (release, public_key) = sign_release(payload, &signing_key).unwrap();
+        publish_release_directory(&source, wasm, &release, &public_key).unwrap();
+
+        publish(PublishArgs {
+            release_dir: source.clone(),
+            destination: destination.clone(),
+            origin: Some("https://publisher.example/apps/test/v0.1.0".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(destination.join("modules/app.wasm")).unwrap(),
+            wasm
+        );
+        assert!(destination.join("release.json").is_file());
+        assert!(destination.join("publisher.public.json").is_file());
+
+        let tampered_source = dir.join("tampered");
+        publish_release_directory(&tampered_source, wasm, &release, &public_key).unwrap();
+        fs::write(tampered_source.join("modules/app.wasm"), b"tampered").unwrap();
+        let rejected_destination = dir.join("rejected");
+        assert!(publish(PublishArgs {
+            release_dir: tampered_source,
+            destination: rejected_destination.clone(),
+            origin: None,
+        })
+        .is_err());
+        assert!(!path_entry_exists(&rejected_destination));
         fs::remove_dir_all(dir).unwrap();
     }
 
