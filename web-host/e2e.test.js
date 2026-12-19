@@ -187,7 +187,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       const query = new URLSearchParams({ origin: appOrigin, appId: "studio.phase3.demo", keyId: publisherRecord.key_id });
       const iframeQuery = query.toString().replaceAll("&", "&amp;");
       send(response, 200,
-        `<!doctype html><title>Developer site</title><h1>Demo page</h1><iframe title="Mycelium app" src="${hostOrigin}/index.html?${iframeQuery}" sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"></iframe>`,
+        `<!doctype html><title>Developer site</title><h1>Demo page</h1><iframe title="Mycelium app" src="${hostOrigin}/index.html?${iframeQuery}" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer"></iframe>`,
         { "Content-Type": "text/html; charset=utf-8" });
     } else {
       send(response, 404, "not found", cors);
