@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { generateKeyPairSync, createHash, sign } from "node:crypto";
 import { createServer } from "node:https";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, extname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -137,6 +137,8 @@ function corsHeaders(hostOrigin) {
 }
 
 test("real browser: launcher and website embed verify, load, and use scoped HTTPS; outage fails closed", { timeout: 120_000 }, async () => {
+  const myceliumCli = process.env.MYCELIUM_BIN_PATH;
+  assert(myceliumCli, "CI must provide the built Mycelium CLI for the publishing conformance step");
   const temp = mkdtempSync(join(tmpdir(), "mycelium-browser-e2e-"));
   const keyPath = join(temp, "key.pem");
   const certPath = join(temp, "cert.pem");
@@ -156,6 +158,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
   let hostCsp;
   let releaseEnvelope;
   let publisherRecord;
+  let publishedDirectory;
   let artifact;
   let failRelease = false;
   let stallArtifact = false;
@@ -193,11 +196,11 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     if (failRelease && url.pathname.endsWith("/release.json")) {
       send(response, 503, "publisher unavailable", cors);
     } else if (url.pathname.endsWith("/release.json")) {
-      const bytes = Buffer.from(JSON.stringify(releaseEnvelope));
+      const bytes = readFileSync(join(publishedDirectory, "release.json"));
       publisherTransfers.push({ path: url.pathname, size: bytes.byteLength });
       send(response, 200, bytes, { ...cors, "Content-Type": "application/json" });
     } else if (url.pathname.endsWith("/publisher.public.json")) {
-      const bytes = Buffer.from(JSON.stringify(publisherRecord));
+      const bytes = readFileSync(join(publishedDirectory, "publisher.public.json"));
       publisherTransfers.push({ path: url.pathname, size: bytes.byteLength });
       send(response, 200, bytes, { ...cors, "Content-Type": "application/json" });
     } else if (url.pathname.endsWith("/app.wasm")) {
@@ -298,6 +301,24 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     };
   };
   releaseEnvelope = signedReleaseAt("0.1.0");
+  const sourceDirectory = join(temp, "release-source");
+  publishedDirectory = join(temp, "publisher-webroot", "apps", "demo");
+  mkdirSync(sourceDirectory, { recursive: true });
+  writeFileSync(join(sourceDirectory, "release.json"), JSON.stringify(releaseEnvelope));
+  writeFileSync(join(sourceDirectory, "publisher.public.json"), JSON.stringify(publisherRecord));
+  writeFileSync(join(sourceDirectory, "app.wasm"), artifact);
+  const publishOutput = execFileSync(myceliumCli, [
+    "publish", "--release-dir", sourceDirectory, "--destination", publishedDirectory, "--origin", appOrigin,
+  ], { encoding: "utf8" });
+  assert(publishOutput.includes("Published studio.phase3.demo@0.1.0"), "CLI must report the published app version");
+  artifact = readFileSync(join(publishedDirectory, "app.wasm"));
+  publisherRecord = JSON.parse(readFileSync(join(publishedDirectory, "publisher.public.json"), "utf8"));
+  assert(artifact.equals(Buffer.from(networkGuest(apiOrigin))),
+    "the web publisher must serve the bytes staged by the Mycelium publishing command");
+  const publishNextRelease = (version) => {
+    releaseEnvelope = signedReleaseAt(version);
+    writeFileSync(join(publishedDirectory, "release.json"), JSON.stringify(releaseEnvelope));
+  };
 
   let browser;
   try {
@@ -364,14 +385,14 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     ]);
 
     // Accept a signed update, then prove a later-served older release is rejected by the local high-water mark.
-    releaseEnvelope = signedReleaseAt("0.2.0");
+    publishNextRelease("0.2.0");
     await page.locator("#launch").click();
     await page.locator("#network-consent").waitFor({ state: "visible" });
     await page.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
     await page.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.2.0"));
     await waitUntil(() => backendRequests.length === 2);
     assert.equal(await page.evaluate(() => localStorage.getItem("mycelium.version-floor.v0:studio.phase3.demo")), "0.2.0");
-    releaseEnvelope = signedReleaseAt("0.1.0");
+    publishNextRelease("0.1.0");
     const staleTransferStart = publisherTransfers.length;
     const stalePage = await context.newPage();
     await stalePage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
@@ -383,7 +404,7 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
       ["/apps/demo/publisher.public.json", "/apps/demo/release.json"],
       "a stale signed descriptor must be rejected before transferring its app artifact");
     assert.equal(backendRequests.length, 2, "a rolled-back signed version must not execute or call the backend");
-    releaseEnvelope = signedReleaseAt("0.2.0");
+    publishNextRelease("0.2.0");
 
     // An in-progress artifact transfer can be canceled; the partial bytes never reach a guest worker.
     const interruptedPage = await context.newPage();

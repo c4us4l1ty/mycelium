@@ -74,6 +74,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p mycelium-cli
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -83,6 +86,8 @@ jobs:
         working-directory: web-host
       - name: Run real-browser Phase 3 test
         working-directory: web-host
+        env:
+          MYCELIUM_BIN_PATH: ${{ github.workspace }}/target/debug/mycelium
         run: |
           set +e
           npm run test:e2e > /tmp/mycelium-browser-e2e.log 2>&1
