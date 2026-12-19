@@ -26,11 +26,11 @@ jobs:
         run: |
           mkdir -p target/wasm-fixtures
           clang --target=wasm32-unknown-unknown -std=c11 -nostdlib \
-            -Wl,--no-entry -Wl,--export-memory -Wl,--allow-undefined \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
             -Isdk/c/include tests/fixtures/c-guest/guest.c \
             -o target/wasm-fixtures/mycelium_c_guest.wasm
           clang++ --target=wasm32-unknown-unknown -std=c++17 -nostdlib -fno-exceptions -fno-rtti \
-            -Wl,--no-entry -Wl,--export-memory -Wl,--allow-undefined \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
             -Isdk/c/include tests/fixtures/cpp-guest/guest.cpp \
             -o target/wasm-fixtures/mycelium_cpp_guest.wasm
       - name: Test workspace with compiled Rust, C, and C++ guest fixtures
@@ -41,7 +41,7 @@ jobs:
           c_fixture="$(realpath target/wasm-fixtures/mycelium_c_guest.wasm)"
           cpp_fixture="$(realpath target/wasm-fixtures/mycelium_cpp_guest.wasm)"
           MYCELIUM_RUST_FIXTURE_WASM="$rust_fixture" MYCELIUM_C_FIXTURE_WASM="$c_fixture" MYCELIUM_CPP_FIXTURE_WASM="$cpp_fixture" cargo test --workspace
-          MYCELIUM_RUST_FIXTURE_WASM="$rust_fixture" npm test --prefix web-host
+          MYCELIUM_RUST_FIXTURE_WASM="$rust_fixture" MYCELIUM_CPP_FIXTURE_WASM="$cpp_fixture" npm test --prefix web-host
       - run: cargo build -p mycelium-sdk --target wasm32-unknown-unknown
       - run: cargo clippy --workspace --all-targets
       - name: Check C and C++ guest header helpers
@@ -77,6 +77,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p mycelium-cli
+      - name: Build C++ framebuffer fixture for the browser host
+        run: |
+          mkdir -p target/wasm-fixtures
+          clang++ --target=wasm32-unknown-unknown -std=c++17 -nostdlib -fno-exceptions -fno-rtti \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
+            -Isdk/c/include tests/fixtures/cpp-guest/guest.cpp \
+            -o target/wasm-fixtures/mycelium_cpp_guest.wasm
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -88,6 +95,7 @@ jobs:
         working-directory: web-host
         env:
           MYCELIUM_BIN_PATH: ${{ github.workspace }}/target/debug/mycelium
+          MYCELIUM_CPP_FIXTURE_WASM: ${{ github.workspace }}/target/wasm-fixtures/mycelium_cpp_guest.wasm
         run: |
           set +e
           npm run test:e2e > /tmp/mycelium-browser-e2e.log 2>&1
@@ -117,11 +125,11 @@ jobs:
           cargo rustc -p mycelium-rust-guest-fixture --target wasm32-unknown-unknown -- -C link-arg=--max-memory=67108864
           mkdir -p target/wasm-fixtures
           clang --target=wasm32-unknown-unknown -std=c11 -nostdlib \
-            -Wl,--no-entry -Wl,--export-memory -Wl,--allow-undefined \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
             -Isdk/c/include tests/fixtures/c-guest/guest.c \
             -o target/wasm-fixtures/mycelium_c_guest.wasm
           clang++ --target=wasm32-unknown-unknown -std=c++17 -nostdlib -fno-exceptions -fno-rtti \
-            -Wl,--no-entry -Wl,--export-memory -Wl,--allow-undefined \
+            -Wl,--no-entry -Wl,--export-memory -Wl,--max-memory=67108864 -Wl,--allow-undefined \
             -Isdk/c/include tests/fixtures/cpp-guest/guest.cpp \
             -o target/wasm-fixtures/mycelium_cpp_guest.wasm
           rust_fixture="$(find target/wasm32-unknown-unknown/debug -type f -name '*mycelium_rust_guest_fixture*.wasm' -print -quit)"

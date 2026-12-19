@@ -570,6 +570,51 @@ test("compiled Rust SDK fixture runs within the browser-host module profile when
   assert.ok(messages.some((message) => message.type === "ui" && JSON.parse(message.json).title === "Rust SDK fixture"));
 });
 
+test("compiled C++ framebuffer fixture draws and responds to browser-host events when CI supplies it", async (t) => {
+  const fixturePath = process.env.MYCELIUM_CPP_FIXTURE_WASM;
+  if (!fixturePath) {
+    t.skip("CI did not supply the compiled C++ framebuffer fixture");
+    return;
+  }
+  const workerSource = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
+  const messages = [];
+  const self = {};
+  const context = vm.createContext({
+    self,
+    postMessage: (message) => messages.push(message),
+    WebAssembly,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Number,
+    Error,
+  });
+  vm.runInContext(workerSource, context);
+  const wasm = new Uint8Array(readFileSync(fixturePath));
+  assert.equal(WebAssembly.validate(wasm), true);
+  await self.onmessage({ data: { type: "init", bytes: wasm.buffer } });
+  await self.onmessage({ data: { type: "activate" } });
+  assert.ok(messages.some((message) => message.type === "started" && message.status === 0 && message.events));
+  assert.ok(messages.some((message) => message.type === "ui" && JSON.parse(message.json).title === "C++ framebuffer fixture" &&
+    JSON.parse(message.json).elements.some((element) => element.type === "button" && element.id === "move-right")));
+  const initialFrame = messages.find((message) => message.type === "frame");
+  assert.deepEqual([initialFrame.width, initialFrame.height, initialFrame.stride], [8, 8, 32]);
+  const pixelAt = (frame, x, y) => {
+    const offset = (y * frame.width + x) * 4;
+    return [...new Uint8Array(frame.rgba).slice(offset, offset + 4)];
+  };
+  assert.deepEqual(pixelAt(initialFrame, 3, 4), [24, 128, 220, 255]);
+
+  messages.length = 0;
+  await self.onmessage({ data: {
+    type: "event",
+    event: { abi: "mycelium.event.v0", type: "button_activate", target_id: "move-right" },
+  } });
+  assert.deepEqual(messages.map((message) => message.type), ["frame", "event_done"]);
+  assert.deepEqual(pixelAt(messages[0], 4, 4), [24, 128, 220, 255]);
+  assert.deepEqual(pixelAt(messages[0], 3, 4), [0, 0, 0, 255]);
+});
+
 test("browser worker rejects wrong ABI signatures, unbounded-size memory, and unknown imports", async () => {
   const workerSource = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
   const run = async (bytes) => {

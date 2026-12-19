@@ -122,7 +122,7 @@ fn rust_sdk_guest_fixture_runs_in_the_reference_host() {
 }
 
 #[test]
-fn cpp_sdk_guest_fixture_runs_ui_and_frame_through_the_reference_host() {
+fn cpp_framebuffer_guest_fixture_runs_ui_and_frame_through_the_reference_host() {
     let Some(path) = std::env::var_os("MYCELIUM_CPP_FIXTURE_WASM") else {
         eprintln!("skipping compiled C++ guest conformance fixture: CI build path is not set");
         return;
@@ -131,16 +131,53 @@ fn cpp_sdk_guest_fixture_runs_ui_and_frame_through_the_reference_host() {
     let (release, key) = signed(&wasm);
     let output = execute_release(&release, &key, &wasm).expect("execute compiled C++ guest");
     assert_eq!(output.status, 0);
-    assert_eq!(output.logs, vec!["C++ guest fixture started".to_string()]);
+    assert_eq!(
+        output.logs,
+        vec!["C++ framebuffer fixture started".to_string()]
+    );
     assert_eq!(
         output.ui.as_deref(),
         Some(
-            r#"{"abi":"mycelium.ui.v0","title":"C++ SDK fixture","elements":[{"type":"text","text":"Runs through Mycelium ABI v0"}]}"#
+            r#"{"abi":"mycelium.ui.v0","title":"C++ framebuffer fixture","elements":[{"type":"text","text":"Move the pixel with a move-right event"},{"type":"button","id":"move-right","label":"Move right"}]}"#
         )
     );
     let frame = output.frame.expect("C++ fixture submits one frame");
-    assert_eq!((frame.width, frame.height, frame.stride), (1, 1, 4));
-    assert_eq!(frame.rgba, [24u8, 128u8, 220u8, 255u8]);
+    assert_eq!((frame.width, frame.height, frame.stride), (8, 8, 32));
+    let player = (4 * 8 + 3) * 4;
+    assert_eq!(
+        &frame.rgba[player..player + 4],
+        &[24u8, 128u8, 220u8, 255u8]
+    );
+}
+
+#[test]
+fn cpp_framebuffer_guest_moves_in_response_to_host_events() {
+    let Some(path) = std::env::var_os("MYCELIUM_CPP_FIXTURE_WASM") else {
+        eprintln!("skipping compiled C++ framebuffer event fixture: CI build path is not set");
+        return;
+    };
+    let wasm = std::fs::read(path).expect("read compiled C++ guest fixture");
+    let (release, key) = signed(&wasm);
+    let events = [
+        r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"move-right"}"#,
+        r#"{"abi":"mycelium.event.v0","type":"button_activate","target_id":"move-right"}"#,
+    ];
+    let output =
+        execute_release_with_events(&release, &key, &wasm, ExecutionLimits::default(), &events)
+            .expect("deliver movement events to C++ framebuffer guest");
+    let frame = output
+        .frame
+        .expect("event handler submits an updated frame");
+    assert_eq!((frame.width, frame.height, frame.stride), (8, 8, 32));
+    let player = (4 * 8 + 5) * 4;
+    assert_eq!(
+        &frame.rgba[player..player + 4],
+        &[24u8, 128u8, 220u8, 255u8]
+    );
+    assert_eq!(
+        &frame.rgba[(4 * 8 + 3) * 4..(4 * 8 + 3) * 4 + 4],
+        &[0, 0, 0, 255]
+    );
 }
 
 #[test]

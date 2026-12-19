@@ -556,6 +556,33 @@ test("real browser: launcher and website embed verify, load, and use scoped HTTP
     const completedResponseBytes = measuredTransfers.reduce((total, transfer) => total + transfer.size, 0);
     assert(completedResponseBytes > 0);
     console.log(`Phase 3 browser record: initial cold start ${firstColdStartMs} ms; 3 guests started, failed-startup egress/UI suppressed, tampered artifact rejected; ${completedResponseBytes} complete publisher-response bytes counted (stale/interrupted metadata included, partial bytes excluded); canceled after ${interruptedArtifactBytes}/${artifact.byteLength} artifact bytes; rollback, offline, and 503 failed closed; no artifact cache reused.`);
+
+    if (process.env.MYCELIUM_CPP_FIXTURE_WASM) {
+      failRelease = false;
+      const cppArtifact = readFileSync(process.env.MYCELIUM_CPP_FIXTURE_WASM);
+      publishNextArtifact(cppArtifact);
+      publishNextRelease("0.3.0");
+      const cppPage = await context.newPage();
+      await cppPage.goto(`${hostOrigin}/index.html?origin=${encodeURIComponent(appOrigin)}&appId=studio.phase3.demo`);
+      await cppPage.locator("#key-id").fill(keyId);
+      await cppPage.locator("#launch").click();
+      await cppPage.locator("#network-consent").waitFor({ state: "visible" });
+      await cppPage.locator("#network-consent").getByRole("button", { name: "Allow for this launch" }).click();
+      await cppPage.waitForFunction(() => document.querySelector("#status").textContent.includes("Running studio.phase3.demo@0.3.0"));
+      await cppPage.locator("#app-frame").waitFor({ state: "visible" });
+      const canvasPixel = (x, y) => cppPage.locator("#app-frame").evaluate((canvas, point) =>
+        Array.from(canvas.getContext("2d").getImageData(point.x, point.y, 1, 1).data), { x, y });
+      assert.deepEqual(await canvasPixel(3, 4), [24, 128, 220, 255], "C++ game must render its initial player position in Chromium");
+      await cppPage.locator("#app-ui").getByRole("button", { name: "Move right" }).click();
+      await cppPage.waitForFunction(() => {
+        const canvas = document.querySelector("#app-frame");
+        return canvas && !canvas.hidden &&
+          Array.from(canvas.getContext("2d").getImageData(4, 4, 1, 1).data).join(",") === "24,128,220,255";
+      });
+      assert.deepEqual(await canvasPixel(3, 4), [0, 0, 0, 255], "C++ game event must clear the previous player position");
+      assert.equal(backendRequests.length, 3, "the framebuffer fixture has no network import or backend traffic");
+      console.log("Phase 2 C++ browser record: signed C++ framebuffer guest started in Chromium and moved its pixel through a host button event.");
+    }
     await context.close();
   } finally {
     await browser?.close();
